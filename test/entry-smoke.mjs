@@ -73,6 +73,11 @@ const req = (method, path, { token, headers, body } = {}) => {
 async function run(method, path, opts) {
   const before = calls;
   const r = await handler.fetch(req(method, path, opts), {}, ENV);
+  // —— 全局契约守卫（T19），对每条用例生效：
+  // 1) 成功响应必须回 x-kv-ops（文档把它当成排查预算消耗的第一入口）
+  if (r.status < 300 && !r.headers.has("x-kv-ops")) throw new Error(`${method} ${path} → ${r.status} 缺少文档声明的 x-kv-ops 头`);
+  // 2) Header 值必须 ASCII —— 含中文会让 Response 构造函数抛错，线上表现为 502
+  for (const [k, v] of r.headers) if (v && /[^\x20-\x7e]/.test(v)) throw new Error(`${method} ${path} 响应头 ${k} 含非 ASCII 字符：${v.slice(0, 40)}`);
   const buf = new Uint8Array(await r.arrayBuffer());
   let text = null;
   try { text = new TextDecoder("utf-8", { fatal: true }).decode(buf); } catch {}
@@ -893,6 +898,62 @@ await t("DELETE /v1/stores/me 分批清空到 0", async () => {
   assert.ok(guard < 60, "清空未在合理轮次内收敛，说明 remaining 计算有误");
   const leftovers = [...mem.keys()].filter((k) => k.includes(STORE));
   assert.equal(leftovers.length, 0, `残留 ${leftovers.length}：${leftovers.slice(0, 4)}`);
+});
+
+/* ---------------- T19：文档端点本身也是接口，必须守住（内容由 openapi.yaml 构建期渲染） ---------------- */
+
+const { SPEC_HASH, SPEC_OPS } = await import("../src/docs.generated.js");
+
+await t("T19 GET /docs 返回 HTML、0 次 KV、带 CSP/nosniff/x-spec-hash", async () => {
+  const r = await run("GET", "/docs");
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.kv, 0, "文档页绝不能读 KV");
+  assert.match(r.headers.get("content-type") || "", /^text\/html; charset=utf-8$/);
+  assert.ok(r.text.startsWith("<!DOCTYPE html>"), "必须是完整 HTML 文档");
+  assert.equal(r.headers.get("x-kv-ops"), "0");
+  assert.match(r.headers.get("x-spec-hash") || "", /^[0-9a-f]{12}$/, "缺构建指纹头");
+  assert.equal(r.headers.get("x-spec-hash"), SPEC_HASH, "响应头指纹与模块常量不一致（文档没重新构建？）");
+  assert.equal(r.headers.get("x-docs-source"), "openapi.yaml", "必须声明文档源头");
+  assert.match(r.headers.get("content-security-policy") || "", /default-src 'none'/, "CSP 未收紧");
+  assert.equal(r.headers.get("x-content-type-options"), "nosniff");
+  assert.match(r.headers.get("link") || "", /rel="service-doc"/, "缺 service-doc Link 头");
+});
+
+await t("T19 GET /docs/api 把 openapi.yaml 里每条端点都渲染出来了", async () => {
+  const r = await run("GET", "/docs/api");
+  assert.equal(r.status, 200, r.text);
+  assert.equal(r.kv, 0);
+  assert.ok(r.text.length > 20000, `API 参考页过小（${r.text.length} 字节）`);
+  // 渲染结构是 <span class="m GET">GET</span><span class="p">/docs</span> —— 必须成对出现才算渲染到位
+  const rx = (str) => str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const missing = SPEC_OPS.filter((o) => {
+    const [m, p] = o.split(" ");
+    return !new RegExp(`class="m ${m}">${m}</span><span class="p">${rx(p)}</span>`).test(r.text);
+  });
+  assert.deepEqual(missing, [], `这些契约里的端点没出现在文档页：${missing.join(", ")}`);
+  const articles = (r.text.match(/<article id="/g) || []).length;
+  assert.equal(articles, SPEC_OPS.length, `article 数 ${articles} ≠ 契约端点数 ${SPEC_OPS.length}`);
+  // 关键信息不能被渲染器吞掉：鉴权、错误信封、每请求 KV 次数
+  for (const needle of ["operationId", "Bearer", "x-kv-ops", "curl -s"]) {
+    assert.ok(r.text.includes(needle), `文档页缺少「${needle}」`);
+  }
+});
+
+await t("T19 文档页不要求鉴权、方法受限、错误仍是 JSON 信封", async () => {
+  const anon = await run("GET", "/docs/api");
+  assert.equal(anon.status, 200, "文档必须匿名可读，否则 AI 抓不到");
+  const post = await run("POST", "/docs", { body: "x" });
+  assert.equal(post.status, 405, post.text);
+  assert.equal(post.json.error.code, "request.method", post.text);
+  assert.ok(post.headers.get("x-request-id"), "错误响应也要带 request-id");
+});
+
+await t("T19 / 落地页与 /meta 都指向文档端点（AI 从任一处都能找到）", async () => {
+  const l = await run("GET", "/");
+  assert.match(l.json.docs, /\/docs$/);
+  assert.match(l.json.apiReference, /\/docs\/api$/);
+  const m = await run("GET", "/meta");
+  assert.deepEqual(m.json.docs, { home: "/docs", api: "/docs/api", source: "openapi.yaml", hash: SPEC_HASH }, JSON.stringify(m.json.docs));
 });
 
 console.log(`\n${pass} passed, ${fail} failed`);

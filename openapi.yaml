@@ -100,8 +100,8 @@ info:
     运维部署步骤（不在接口里）见 git 历史中的 README 与 `PLAN.md`；接口变更后跑 `npm run check` 守契约。
 
 externalDocs:
-  description: 上游语义基线 AwesomeKV（本项目只借鉴接口语义，不复制源码）
-  url: https://github.com/GitHub30/AwesomeKV
+  description: 网页版 API 参考（本文件构建期渲染而成，端点/参数/响应与代码同源）
+  url: https://kvcache.731001.xyz/docs/api
 
 servers:
   - url: https://kvcache.731001.xyz
@@ -113,6 +113,8 @@ security:
   - {}
 
 tags:
+  - name: docs
+    description: 文档页本身（/docs 总入口、/docs/api 接口参考）；内容由 openapi.yaml 构建期渲染，0 次 KV。
   - name: discovery
     description: "匿名可读的自检端点（`/`、`/healthz`、`/meta`）。上线后先跑 `/meta` 确认生效的是哪一版。"
   - name: stores
@@ -284,6 +286,24 @@ components:
         enum: ["1"]
 
   headers:
+    X-Spec-Hash:
+      description: 渲染本页所用的 openapi.yaml 的 sha256 前 12 位 —— 用来确认文档与线上函数是同一次构建
+      schema:
+        type: string
+    X-Docs-Source:
+      description: 固定 `openapi.yaml`，表明文档不是手抄的第二份
+      schema:
+        type: string
+    CacheControlDocs:
+      description: 文档页 `public, max-age=300, s-maxage=3600`（可被 CDN 缓存，省函数调用）
+      schema:
+        type: string
+    DocsCSP:
+      description: |
+        `default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'`
+        —— 页面自带样式且无任何脚本，收紧 CSP 只为防御性兜底。
+      schema:
+        { type: string }
     X-Kv-Ops:
       description: |
         **本次请求实际消耗的 KV 调用次数**（成功与失败响应都带）。
@@ -807,6 +827,51 @@ components:
               value: { error: { code: auth.expired, message: "token expired", retryable: false, requestId: "Qw77" } }
 
 paths:
+  # ────────────────────────────── 文档页（构建期由本文件渲染成 HTML 内联进函数）
+  /docs:
+    get:
+      tags: [docs]
+      operationId: docsHome
+      summary: 开发文档总入口（HTML，0 次 KV）
+      description: |
+        由仓库 `openapi.yaml` 在构建期渲染生成，随函数一起发布 —— 所以**接口改了，文档不可能忘了改**。
+        无鉴权、不读 KV、带 CSP（只允许内联样式，页面里没有 script）、`x-spec-hash` 指明契约版本。
+        内容包含：Base URL、鉴权与 caps、六个必须知道的契约要点、限额与配额、每端点 KV 调用次数、端点总览。
+      security: []
+      responses:
+        "200":
+          description: HTML 页面
+          headers:
+            X-Spec-Hash: { $ref: '#/components/headers/X-Spec-Hash' }
+            X-Docs-Source: { $ref: '#/components/headers/X-Docs-Source' }
+            Cache-Control: { $ref: '#/components/headers/CacheControlDocs' }
+            Content-Security-Policy: { $ref: '#/components/headers/DocsCSP' }
+          content:
+            text/html: { schema: { type: string } }
+        "405": { $ref: '#/components/responses/Error' }
+
+  /docs/api:
+    get:
+      tags: [docs]
+      operationId: docsApi
+      summary: API 参考（HTML，全部端点，0 次 KV）
+      description: |
+        逐端点列出：方法、路径、summary、description、参数表（含位置与必填）、请求体结构、
+        全部响应码与结构、鉴权要求、curl 范例。左侧为按 tag 分组的锚点导航。
+        同样是构建期渲染，无鉴权、不读 KV。
+      security: []
+      responses:
+        "200":
+          description: HTML 页面
+          headers:
+            X-Spec-Hash: { $ref: '#/components/headers/X-Spec-Hash' }
+            X-Docs-Source: { $ref: '#/components/headers/X-Docs-Source' }
+            Cache-Control: { $ref: '#/components/headers/CacheControlDocs' }
+            Content-Security-Policy: { $ref: '#/components/headers/DocsCSP' }
+          content:
+            text/html: { schema: { type: string } }
+        "405": { $ref: '#/components/responses/Error' }
+
   # ────────────────────────────── 发现类（无需令牌）
   /:
     get:

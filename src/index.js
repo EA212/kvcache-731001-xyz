@@ -10,6 +10,8 @@
  *     可选 m1 明细键」补齐，且后两者只在真的用到时才花调用次数
  *
  * 路由
+ *   GET    /docs                  开发文档总入口（0 次 KV，构建期由 openapi.yaml 渲染）
+ *   GET    /docs/api              API 参考（0 次 KV，同上）
  *   GET    /                      用法与限额（0 次 KV）
  *   GET    /healthz               探活（0）
  *   GET    /meta                  cfg.global + 生效限额（≤1）
@@ -36,8 +38,29 @@ import {
   maybeFlushIndex, pendingCount, purgeStore, readBody, readValue, setPublic, trackWrite, writeValue,
 } from "./store.js";
 import { mimeOf } from "./mime.js";
+import { SPEC_HASH, DOCS_HOME, DOCS_API } from "./docs.generated.js";
 
-const RESERVED = new Set(["", "v1", "meta", "healthz", "index.json", "openapi.json", "debug", "admin", "favicon.ico", "robots.txt"]);
+const RESERVED = new Set(["", "v1", "meta", "healthz", "index.json", "openapi.json", "docs", "llms.txt", "debug", "admin", "favicon.ico", "robots.txt"]);
+
+/**
+ * 文档页（/docs 总入口、/docs/api 接口参考）
+ * 内容由构建期从 openapi.yaml 渲染成静态 HTML 内联进函数：
+ *   · 0 次 KV、不鉴权、不读请求体 ⇒ 任何 AI / 浏览器拿 URL 就能读
+ *   · CSP 收紧到只允许内联样式（页面里没有 <script>），HTML 来自仓库源文件而非用户数据
+ */
+function docsPage(request, html) {
+  if (request.method !== "GET" && request.method !== "HEAD") throw new ApiError(405, "request.method", "GET or HEAD");
+  const headers = {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "public, max-age=300, s-maxage=3600",
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'",
+    "x-docs-source": "openapi.yaml",
+    "x-spec-hash": SPEC_HASH,
+    link: '</docs>; rel="service-doc"; title="Documentation", </docs/api>; rel="service-doc"; title="API Reference"',
+  };
+  return new Response(request.method === "HEAD" ? null : html, { status: 200, headers });
+}
 
 export default {
   async fetch(request, ctx, maybeEnv) {
@@ -82,9 +105,11 @@ async function route(request, url, kv, cfg, env, reqId) {
   const p = url.pathname;
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...CORS, "Access-Control-Max-Age": "86400" } });
 
-  if (p === "/" || p === "/index.json") return landing(cfg);
+  if (p === "/" || p === "/index.json") return landing(cfg, url);
   if (p === "/healthz") return json({ ok: 1, namespace: cfg.namespace, budget: cfg.kvBudget, edgeCache: edgeAvailable(), consistency: "eventual", propagationSecondsMax: 300 });
   if (p === "/meta") return meta(cfg, kv);
+  if (p === "/docs" || p === "/docs/") return docsPage(request, DOCS_HOME);
+  if (p === "/docs/api" || p === "/docs/api/") return docsPage(request, DOCS_API);
   if (p === "/debug/echo") return echo(request, cfg);
   if (p === "/debug/kv") return debugKv(request, url, kv, cfg);
 
@@ -530,6 +555,7 @@ async function meta(cfg, kv) {
   try { g = JSON.parse((await kv.get("cfg.global", "text")) || "null"); } catch {}
   return json({
     service: "kvcache-esa", spec: "2026-12-26", namespace: cfg.namespace,
+    docs: { home: "/docs", api: "/docs/api", source: "openapi.yaml", hash: SPEC_HASH },
     consistency: "eventual", propagationSecondsMax: 300,
     kvBudgetPerRequest: kvBudgetOf(kv), nativeTtl: cfg.nativeTtl,
     ttlCapability: {
@@ -619,10 +645,12 @@ async function echo(request, cfg) {
   return json({ method: request.method, url: request.url, headers: h });
 }
 
-function landing(cfg) {
+function landing(cfg, url) {
   return json({
     name: "kvcache-esa",
     basedir: "/v1",
+    docs: `${url.protocol}//${url.host}/docs`,           // 开发文档总入口（HTML）
+    apiReference: `${url.protocol}//${url.host}/docs/api`, // API 参考（HTML，22 端点）
     upstream: "GitHub30/AwesomeKV (Cloudflare Workers KV) → 本服务：阿里云 ESA 边缘函数 + Edge KV",
     quickstart: [
       `curl -X POST ${'$BASE'}/v1/stores -H 'content-type: application/json' -d '{"caps":"rwp"}'`,
