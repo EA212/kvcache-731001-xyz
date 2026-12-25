@@ -78,7 +78,12 @@ esa.jsonc kv.json  项目配置与本地调试 mock
 
 1. ESA 控制台 → **边缘计算和 AI → KV 存储 → 创建存储空间**：名字 `kvcache`
    （ER 代码里不能创建 namespace；免费站点套餐下边缘存储是按量付费，先去「费用中心」设额度预警）。
-2. GitHub 仓库 `EA212/kvcache-731001-xyz` 已推送（现有内容 = 首个提交，含 src/test/tools/esa.jsonc）。
+2. **Edge KV 存储空间（namespace）必须手动先建**：ESA 控制台 → 「边缘计算和 AI」→「KV 存储」→ 创建存储空间，
+   名称 `kvcache`（要和函数变量 `KV_NAMESPACE` 完全一致）。原因：ER 内置 API 只能读写已存在的
+   存储空间，**不能在函数里创建 namespace**（创建属于控制面：控制台 / OpenAPI `CreateKvNamespace`）。
+   没建的话：`/healthz` 与鉴权类请求照常，但数据面会在 `x-kv-ops=1` 处报
+   `store.namespace_missing`；用 `curl -H "authorization: Bearer $KV_ADMIN_TOKEN" "$BASE/debug/kv?step=write"` 可当场确认。
+3. GitHub 仓库 `EA212/kvcache-731001-xyz`（main）已含源码 + 产物 + 配置。
 
 ### 4.2 入口与表单填法
 
@@ -127,7 +132,7 @@ esa.jsonc kv.json  项目配置与本地调试 mock
 | `KV_BODY_MAX` | `262144` | 否 | 否 |
 | `KV_SELF_SERVICE` | `true`（想只自己发号就 `false`） | 否 | 否 |
 | `KV_REQUIRE_AUTH` | `true` | 否 | 否 |
-| `KV_BLOCKED_STORES` | 空；封禁时填 `s_xxx,s_yyy` | 否 | 否 |
+| `KV_BLOCKED_STORES` | **留空**（填 `null` 也会被当空处理，但别养成习惯）；封禁时填 `s_xxx,s_yyy` | 否 | 否 |
 
 ### 4.4 触发入口与规则（免费额度：函数路由 5 条 / 缓存规则 5 条 / 频次控制 1 条 / LE 证书 5 张）
 

@@ -44,6 +44,7 @@ const ENV = {
   KV_SIGNING_SECRET: "unit-test-secret-change-me",
   KV_ADMIN_TOKEN: "admin-token-1",
   KV_BODY_MAX: "65536",
+  KV_BLOCKED_STORES: "null",   // 控制台误填字面量 null，应被当空处理
   KV_BUDGET: "8",   // 测试按 8 跑；线上默认 4（见 config.kvBudget）
 };
 
@@ -324,6 +325,19 @@ await t("管理端点需要 ADMIN_TOKEN", async () => {
   assert.equal(wrong.status, 403, wrong.text);
   const ok = await run("GET", "/debug/echo", { token: "admin-token-1" });
   assert.equal(ok.status, 200, ok.text);
+});
+
+await t("/debug/kv 管理员探针（验证 namespace 与原生 TTL）", async () => {
+  const no = await run("GET", "/debug/kv?step=write");
+  assert.equal(no.status, 401, no.text);
+  const w = await run("GET", "/debug/kv?step=write&ttl=5", { token: "admin-token-1" });
+  assert.equal(w.status, 200, w.text);
+  assert.equal(w.json.readBack, true);
+  assert.equal(w.json.kvOps, 2, `写+读 = ${w.json.kvOps}`);
+  const rd = await run("GET", "/debug/kv?step=read", { token: "admin-token-1" });
+  assert.equal(rd.status, 200, rd.text);
+  assert.equal(rd.json.exists, true);
+  assert.equal(rd.json.kvOps, 1);
 });
 
 await t("DELETE /v1/stores/me 分批清空到 0", async () => {

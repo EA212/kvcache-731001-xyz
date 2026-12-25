@@ -41,7 +41,11 @@ export function readConfig(env = {}) {
     signingSecretPrev: String(g("KV_SIGNING_SECRET_PREV") || ""),
     signingSecret2: String(g("KV_SIGNING_SECRET_2") || ""),
     adminToken: String(g("KV_ADMIN_TOKEN") || ""),
-    blockedStores: String(g("KV_BLOCKED_STORES") || ""),
+    // 控制台很容易填成 "null" / "undefined" 字面量，这里一律当空处理
+    blockedStores: (() => {
+      const v = String(g("KV_BLOCKED_STORES") ?? "").trim();
+      return ["", "null", "undefined", "none"].includes(v.toLowerCase()) ? "" : v;
+    })(),
     requireAuth: bool(g("KV_REQUIRE_AUTH"), true),
     selfService: bool(g("KV_SELF_SERVICE"), true),
     nativeTtl: bool(g("KV_NATIVE_TTL"), true),

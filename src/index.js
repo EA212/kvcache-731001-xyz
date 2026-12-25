@@ -82,6 +82,7 @@ async function route(request, url, kv, cfg, env, reqId) {
   if (p === "/healthz") return json({ ok: 1, namespace: cfg.namespace, budget: cfg.kvBudget, consistency: "eventual", propagationSecondsMax: 300 });
   if (p === "/meta") return meta(cfg, kv);
   if (p === "/debug/echo") return echo(request, cfg);
+  if (p === "/debug/kv") return debugKv(request, url, kv, cfg);
 
   if (p.startsWith("/v1/stores")) return stores(request, url, kv, cfg);
   if (p.startsWith("/v1/kv")) return data(request, url, kv, cfg);
@@ -398,6 +399,31 @@ async function meta(cfg, kv) {
     plan: g?.plan || "free (site plan, overseas only)",
     notice: g?.notice || "免费套餐：无 SLA、平台侧频控自动生效、不要当数据库用",
   });
+}
+
+/**
+ * GET /debug/kv?step=write&ttl=5   → 写探针键（带 expiration_ttl）并立刻读回
+ * GET /debug/kv?step=read          → 隔几秒再读：键没了 = 原生 TTL 生效；还在 = 不生效
+ * 同时验证 KV 存储空间是否已创建（没建会在 put 时报错）
+ */
+async function debugKv(request, url, kv, cfg) {
+  const token = bearerFor(request);
+  if (!token) throw new ApiError(401, "auth.missing", "admin token required");
+  if (!cfg.adminToken || token !== cfg.adminToken) throw new ApiError(403, "auth.scope_denied", "admin only");
+  const step = url.searchParams.get("step") || "write";
+  const ttl = Math.max(1, Number(url.searchParams.get("ttl")) || 5);
+  const k = "__probe__." + Date.now();
+  if (step === "read") {
+    const v = await kv.get("__probe__last", "text");
+    return json({ step, exists: v !== undefined && v !== null, verdict: v == null ? "原生 TTL 生效（键已自动过期）" : "原生 TTL 未生效，请设 KV_NATIVE_TTL=false", key: "__probe__last", kvOps: kv.st.ops });
+  }
+  await kv.put("__probe__last", "x", { ttl });
+  const back = await kv.get("__probe__last", "text");
+  return json({ step: "write", namespace: cfg.namespace, wrote: true, readBack: back !== undefined, ttlRequested: ttl, verdict: `若 ${ttl}s 后 step=read 显示 exists=false → expiration_ttl 有效`, key: "__probe__last", kvOps: kv.st.ops, tip: "若本请求报错 InvalidNameSpace.NotFound，说明控制台还没建该存储空间" });
+}
+
+function bearerFor(request) {
+  return (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim() || request.headers.get("x-kv-token") || "";
 }
 
 async function echo(request, cfg) {
