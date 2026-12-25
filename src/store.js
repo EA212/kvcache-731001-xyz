@@ -12,7 +12,7 @@ import { K, decodeKey, encodeKey, etagOf, physKey, utf8 } from "./codec.js";
 import { mimeOf } from "./mime.js";
 
 // 免费版单次调用 KV ≤10 次；留 1–2 次给索引写回等收尾，超出即早退（不是限流，是预算边界）
-const KV_BUDGET = 8;
+const KV_BUDGET = 4; // 可被函数变量 KV_BUDGET 覆盖（官方两处口径：KV≤10 / 子请求≤4）
 
 export class KvError extends Error {
   constructor(code, message, status = 502) { super(message); this.code = code; this.status = status; }

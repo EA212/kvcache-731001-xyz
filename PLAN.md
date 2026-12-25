@@ -11,6 +11,11 @@
 | 免费套餐：边缘函数 10 万请求/天、函数路由 5 条、缓存规则 5 条、频次控制 1 条、智能限频/一键防盗刷支持、Let's Encrypt 5 张证书、**边缘存储按量付费**、无 SLA、无工单 | 套餐功能对比（2026-10-28） |
 | 写类请求单价约为读的 **9 倍**（0.7 元/百万次读 vs 6.5 元/百万次 PUT/DELETE/LIST），存储按 GB·小时计 | 计算套餐计费页单价表 / EdgeKV 计费（同比例） |
 | OpenAPI 侧 `PutKv/BatchPutKv` 支持 `ExpirationTtl`；社区生产代码用 `edgeKv.put(k,v,{expiration_ttl})`（文档未记载，需实测） | PutKv（2026-12-14）/ 第三方 ESA 生产代码 |
+| **函数单次执行 fetch 子请求 = 4 个**（与计费页「免费 KV 请求 ≤10」口径不一致 → 预算做成变量，默认 4） | 函数和Pages 使用限制（2026-11-23） |
+| **网关等待函数 10 秒**，超时客户端 504；函数响应上限 120 秒；代码包 4 MB | 函数和Pages 使用限制（2026-11-23） |
+| Pages：2000 文件 / 单文件 25 MB / 部署包 1024 MB；**云函数**：包 250 MB、300 秒、Node 20.x、部分 Region | 函数和Pages（2026-11-23） |
+| **`esa.jsonc` 优先级高于控制台**，文件里有的项在页面上改了不生效；包管理支持 npm/pnpm/yarn/cnpm/bun | 构建指南 build-pages（2026-11-23） |
+| **配置了 `assets.notFoundStrategy` 时，带 `Sec-Fetch-Mode: navigate` 的导航请求不执行函数脚本** | 构建指南 build-pages（2026-11-23） |
 | OpenAPI 错误码含 `TooManyRequests`、**`TooQuickRequests`（写/删太频繁）**、`InvalidKey.ExceedsMaximum`、`InvalidValue.ExceedsMaximum`、`InvalidNameSpace.NotFound/QuotaFull` | KV OpenAPI 错误码表 |
 | 不含中国内地加速无需工信部 ICP 备案；域名需实名认证；账号仍需实名 | ESA 接入区域规则（控制台/文档） |
 
@@ -104,6 +109,7 @@
 | T0-2 | 值原样存、无信封、无 base64（原 T2） | `src/store.js` `writeValue/readValue/sniffCt` | 「PUT/GET 各 1 次 KV，值原样返回」「二进制 byte 级保真」（`Buffer.compare` 逐字节） | 1 / 2(带 meta) |
 | T0-3 | 自签 HMAC 令牌，鉴权零 KV（原 T3） | `src/tokens.js` + `index.js auth()` | 「创建 store 不产生任何 KV 调用」「坏签名 401（0 次 KV）」 | 0 |
 | T0-4 | 索引单文档 + 惰性攒批写回（原 T4/M9） | `src/store.js` `trackWrite/flushIndex/maybeFlushIndex` | 「连续写 5 次不产生索引调用」「`?sync=1` 落盘后模拟 isolate 丢失仍可列出」 | 写 1 / list 1 |
+| T0-4b | 新增：预算可调 `KV_BUDGET`（默认 4，因官方「子请求 4」与「KV ≤10」口径打架），纯 API 站点不配 assets/notFoundStrategy | `src/config.js` `src/index.js` `esa.jsonc` | 新增构建产物用例 `test/dist-smoke.mjs` → 24 passed | 写 1 / 读 1 |
 | T0-5 | 移除限流/熔断/配额账本（原 T5、M4/M11） | 删除 `us.*`、`account/flushUsage`、令牌桶；`err.limited` 取消 | 全仓 `grep "us."` 无命中；测试内断言写路径 KV=1 | — |
 | T0-6 | 异常一律 JSON 信封，绝不 599（原 T0-8/M5） | `index.js` 顶层 catch + `config.errorResponse` | 「平台错误码透传为 429（而不是 599）」「KV 抛错 → 502」 | — |
 | T0-7 | batch 收敛（原 T11/M6） | `index.js batch()`：batchPut≤5、batchGet≤6、batchDelete≤7 | 「batchPut/batchGet 预算可控」（≤5 / ≤4） | — |

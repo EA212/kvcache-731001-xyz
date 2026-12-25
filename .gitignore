@@ -7,3 +7,5 @@ esa-*.zip
 .env.*
 dev.vars
 kv.local.json
+dist/
+node_modules/

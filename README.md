@@ -53,59 +53,106 @@ src/codec.js   key 编址（双通道）+ 摘要/ETag + base64url
 src/tokens.js  自签 HMAC 令牌（签发/验签/轮换/封禁）
 src/mime.js    安全 MIME 白名单
 src/config.js  函数变量 → 配置；统一错误信封
-test/smoke.mjs 24 项回归（Node 22 + EdgeKV 桩，含「KV 调用次数」断言）
+test/smoke.mjs  24 项回归（Node 22 + EdgeKV 桩，断言含「每请求 KV 调用次数」）
+test/dist-smoke.mjs 对打包产物 dist/index.js 跑同一套断言
 tools/kvcli.mjs 零依赖命令行客户端 / SDK 样例
 tools/janitor.mjs 控制面（OpenAPI：ListKvs 审计、索引重建、孤儿 GC、写 cfg.global）
 PLAN.md         规划表（T0-x = P0，T1-x = P1）
 esa.jsonc kv.json  项目配置与本地调试 mock
 ```
 
-## 4. 部署（站点免费套餐，站点 = `kvcache.731001.xyz`，加速区域不含中国内地 → 无需 ICP 备案）
+## 4. 部署（站点免费套餐 · 站点即 `kvcache.731001.xyz` · 不含中国内地 → 无需 ICP 备案）
 
-> 已确认：`kvcache.731001.xyz` 可以**直接作为一个站点**接入（不必退回 `731001.xyz` 建站再加子记录）。
-> 因此下面的路由/规则统一以主机名 `kvcache.731001.xyz` 为前缀书写。
+### 4.0 先读这三条官方约束（决定怎么填表单）
 
-```bash
-# 0) 前置：KV 存储必须已开通，namespace 先建好（ER 内无法创建）
-#    控制台 → 边缘计算和 AI → KV 存储 → 创建存储空间：kvcache
+| 约束 | 数值（官方） | 对本项目的意义 |
+|---|---|---|
+| 函数单次执行 **fetch 子请求数量** | **4 个**（函数和Pages 使用限制，2026-11-23） | 与计费页「免费版 KV 请求数 ≤10」口径不一致 → 代码把预算做成函数变量 `KV_BUDGET`，**默认 4（保守）** |
+| 网关等待函数时间 | **10 秒**，超时客户端得 **504**；函数总响应 ≤120 秒 | 所有 handler 都在毫秒级；批量/清空端点已按预算早退 |
+| **`esa.jsonc` 优先级高于控制台** | 文件存在时，控制台对应配置项失效，必须改文件再推分支 | 所以下面表格里被 esa.jsonc 管住的项，你在页面上改了也不生效 |
+| `assets.notFoundStrategy` + 函数脚本同时配置 | **导航请求（带 `Sec-Fetch-Mode: navigate`）不执行函数脚本** | 所以本项目**不配 assets**：纯 API 站点。将来放文档站请另建项目/子域名 |
+| 代码包 / Pages 文件 | 函数代码 4 MB；Pages 2000 文件、单文件 25 MB | 打包后入口 39 KB，无压力 |
+| 云函数（如需 janitor 上云） | 包 250 MB、单次 300 秒、Node.js 20.x、仅部分 Region | 控制面脚本可以放云函数，不进边缘热路径 |
 
-# 方式 A：GitHub 导入（推荐，改代码 push 即自动构建）
-#   ESA 控制台 → 边缘计算和 AI → 函数和 Pages → 导入 GitHub 仓库 → EA212/kvcache-731001-xyz
-#   构建配置会自动读取本仓 esa.jsonc（entry: src/index.js）
+### 4.1 前置（一次性）
 
-# 方式 B：CLI 直传
-npm i -g esa-cli            # 1.0.14（2026-11-12）
-esa-cli login               # 用 RAM 用户 AK/SK（建议只授予 ESA 相关权限）
+1. ESA 控制台 → **边缘计算和 AI → KV 存储 → 创建存储空间**：名字 `kvcache`
+   （ER 代码里不能创建 namespace；免费站点套餐下边缘存储是按量付费，先去「费用中心」设额度预警）。
+2. GitHub 仓库 `EA212/kvcache-731001-xyz` 已推送（现有内容 = 首个提交，含 src/test/tools/esa.jsonc）。
 
-cd kvcache-esa
-node test/smoke.mjs         # 24 passed 再部署
-esa-cli init                # 或直接沿用本目录的 esa.jsonc
-esa-cli dev                 # 本地调试；KV 走同目录 kv.json 模拟，不碰线上数据
-esa-cli commit              # 生成版本
-esa-cli deploy              # 发测试环境 → 验证 → 发生产
+### 4.2 入口与表单填法
+
+路径：**ESA 控制台 → 边缘计算和 AI → 函数和 Pages → 「创建」→ 页签「导入 Github 仓库」**
+→ 添加 Github 账户（授权 All repositories）→ 选仓库 `EA212/kvcache-731001-xyz` → 下一步 → 填「构建信息」→ 开始部署。
+
+因为你仓库里**已经有 `esa.jsonc`**，这些项会被文件接管（页面上同名项灰掉/不生效）。文件内容与作用：
+
+```jsonc
+{
+  "name": "kvcache-731001-xyz",     // 部署到哪个项目；不存在则自动建
+  "entry": "./dist/index.js",       // 真正执行的文件 = esbuild 打包后的单文件入口
+  "installCommand": "npm install",  // 装 esbuild（唯一的 devDependency）
+  "buildCommand": "npm run build"   // esbuild 打包 src/*.js → dist/index.js
+  // 刻意不写 assets：避免 notFoundStrategy 抢走浏览器导航请求，导致函数不执行
+}
 ```
 
-**函数变量**（控制台 → 应用 → 构建信息 → 函数变量；免费版容量 16KB；敏感值勾「加密存储」；改完必须重新 commit/deploy 才生效）：
+页面上仍要你亲手填/确认的项：
 
-| 变量 | 必填 | 说明 |
+| 表单字段 | 填什么 | 说明 |
 |---|---|---|
-| `KV_SIGNING_SECRET` | ✅ | 签令牌，泄露 = 可伪造任意 store 令牌；轮换时把旧值放 `KV_SIGNING_SECRET_2` |
-| `KV_NAMESPACE` |  | 默认 `kvcache` |
-| `KV_ADMIN_TOKEN` |  | `/debug/echo`（确认客户端真实 IP 头）与管理动作 |
-| `KV_SELF_SERVICE` |  | 默认 true；改成 false 就只由你手工发令牌 |
-| `KV_REQUIRE_AUTH` |  | 默认 true；置 false 退化回上游的无鉴权模式（只适合自己玩） |
-| `KV_NATIVE_TTL` |  | 默认 true（用 `expiration_ttl`）；若实测无效改 false 走软过期（每次带 TTL 的写 +1 次） |
-| `KV_BODY_MAX` |  | 默认 262144 |
-| `KV_BLOCKED_STORES` |  | 逗号分隔的封禁 store id |
+| 项目名称 | `kvcache-731001-xyz` | 小写字母开头、只含小写字母/数字/连字符、长度 ≥2 |
+| 生产分支 | `main` | 推 main 即自动构建 + 自动部署到生产环境 |
+| 非生产分支构建 | **关闭**（想留 PR 预览再开） | 开启后非生产分支只构建、不自动部署 |
+| 安装命令 | `npm install`（esa.jsonc 已写同值，可留空由文件接管） | 支持 npm/pnpm/yarn/cnpm/bun |
+| 构建命令 | `npm run build`（同上） | 空字符串 = 跳过构建 |
+| 根目录 | `/` | 单仓单项目，不是 monorepo |
+| 静态资源目录 | **留空** | 见上表第 4 行；填了会遮蔽导航请求 |
+| 函数文件路径 | `./dist/index.js` | 由 esa.jsonc 的 `entry` 决定 |
+| Node.js 版本 | `26.x`（保持默认） | 只是**构建**用的版本；运行环境是 V8 Isolate（ES6）。`package.json` 里已写 `engines.node: "26"`，优先级更高 |
+| 环境变量 | 留空 | 构建期变量（`process.env`），运行期密钥用下面的「函数变量」 |
 
-**路由与规则**（免费版：函数路由 5 条、缓存规则 5 条、频次控制 1 条）
+### 4.3 函数变量（项目详情 → 构建信息 → 函数变量；**键创建后不可改**；改值需重新发布版本才生效；总数/容量 16 KB）
 
-1. 函数路由：`kvcache.731001.xyz/*` → 本函数（同域名同时有「域名绑定」和「路由」时路由优先；简单模式必须带主机名）。
-2. 缓存规则①：`(starts_with(http.request.uri, "/v1/pub/"))` → 边缘缓存 TTL 86400。
-3. 缓存规则②：`/v1/kv` 与 `/v1/stores` 前缀 → **绕过缓存**（否则带令牌的读会被跨用户缓存，属于安全事故）。
-4. 频次控制①：按客户端 IP 设阈值，挡住扫描器与脚本刷量。
-5. SSL/TLS：申请 Let's Encrypt 免费证书（免费版 5 张额度）+ 强制 HTTPS。
-6. ⚠️ 控制台给的调试域名 `*.debug.er.aliyun-esa.net` 带 token / 307 跳转，**不能当 API base**，必须绑自己的子域名。
+| 键 | 值（示例/生成方式） | 加密存储 | 必填 |
+|---|---|---|---|
+| `KV_SIGNING_SECRET` | `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"` | ✅ | 是（丢了=令牌全废） |
+| `KV_ADMIN_TOKEN` | 同上再生成一个 | ✅ | 建议（管理/自检端点） |
+| `KV_NAMESPACE` | `kvcache` | 否 | 否（默认即 kvcache） |
+| `KV_BUDGET` | `4`（实测平台宽容后改 8） | 否 | 否 |
+| `KV_NATIVE_TTL` | `true`（真机验证 V-1 后定） | 否 | 否 |
+| `KV_BODY_MAX` | `262144` | 否 | 否 |
+| `KV_SELF_SERVICE` | `true`（想只自己发号就 `false`） | 否 | 否 |
+| `KV_REQUIRE_AUTH` | `true` | 否 | 否 |
+| `KV_BLOCKED_STORES` | 空；封禁时填 `s_xxx,s_yyy` | 否 | 否 |
+
+### 4.4 触发入口与规则（免费额度：函数路由 5 条 / 缓存规则 5 条 / 频次控制 1 条 / LE 证书 5 张）
+
+项目详情 → **「域名」页签**：
+
+1. **域名绑定** → 添加域名 `kvcache.731001.xyz`（站点 NS 接入时会自动生成 DNS 记录；CNAME 接入要回 DNS 服务商加那条 CNAME）。
+   函数即该域名的源站，整域名流量都进函数 → 对本项目最省事。
+2. 若你更想用路由：添加路由 `kvcache.731001.xyz/*`（简单模式必须带主机名；同域名下**路由优先于域名绑定**，两者不要同时留）。
+3. **站点 → SSL/TLS**：申请 Let's Encrypt 证书 + 开启强制 HTTPS（绑定的域名继承站点配置，站点没证书则 HTTPS 不可用）。
+4. **规则 → 缓存规则**（2 条即可）：
+   - `(starts_with(http.request.uri, "/v1/pub/"))` → 边缘缓存 86400 秒（公共读走 CDN，KV 零调用）
+   - 主机名等于 `kvcache.731001.xyz` 且 URI 以 `/v1/kv` 开头 → **绕过缓存**（否则带令牌的读会被跨用户缓存，属安全事故）
+5. **安全 → 频次控制**（1 条）：按客户端 IP 设阈值，例如 10 秒 300 次拦截。（这一步平台做，应用层不做限流。）
+
+### 4.5 上线后自检顺序
+
+```bash
+BASE=https://kvcache.731001.xyz
+curl -s $BASE/healthz                 # 网关/函数是否活着（无 KV）
+curl -s $BASE/meta | head -40         # 生效限额与预算
+curl -i $BASE/v1/kv/x                 # 期望 401 JSON —— 若返回 HTML 或 599，说明域名/证书或异常路径有问题
+curl -s -X POST $BASE/v1/stores -H 'content-type: application/json' -d '{"caps":"rwp"}'   # 建号，应 0 次 KV（看 x-kv-ops）
+```
+
+## 4b. 不想动仓库的两条备选部署路径
+
+- **零构建版**：`esa.jsonc` 改成 `installCommand: ""`、`buildCommand: ""`，并把 `dist/index.js`（39 KB，单文件自包含）提交进仓库，`entry` 仍指 `./dist/index.js`。云端不再装任何包，最抗网络/额度抖动；改代码后本地 `npm run build` 再提交。
+- **控制台直接粘代码**：不走 GitHub。**边缘计算和 AI → 函数和 Pages → 创建 → 选择函数模板/空白函数**，把 `dist/index.js` 全文粘进代码编辑器 → 保存 → 右侧调试面板试请求 → **生成版本** → 发布测试环境 → 发布生产环境 → 再按 §4.4 绑域名。适合先验证，之后仍建议回到 GitHub 流。
 
 ## 5. 验收（部署后逐条跑）
 

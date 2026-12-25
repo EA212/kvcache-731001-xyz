@@ -47,7 +47,7 @@ export default {
     const cfg = readConfig(env);
     let kv = null;
     try {
-      kv = makeKv(cfg.namespace);
+      kv = makeKv(cfg.namespace, cfg.kvBudget);
       const url = new URL(request.url);
       const res = await route(request, url, kv, cfg, env, reqId);
       set(res, "x-request-id", reqId);
@@ -79,7 +79,7 @@ async function route(request, url, kv, cfg, env, reqId) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...CORS, "Access-Control-Max-Age": "86400" } });
 
   if (p === "/" || p === "/index.json") return landing(cfg);
-  if (p === "/healthz") return json({ ok: 1, namespace: cfg.namespace, budget: 8, consistency: "eventual", propagationSecondsMax: 300 });
+  if (p === "/healthz") return json({ ok: 1, namespace: cfg.namespace, budget: cfg.kvBudget, consistency: "eventual", propagationSecondsMax: 300 });
   if (p === "/meta") return meta(cfg, kv);
   if (p === "/debug/echo") return echo(request, cfg);
 
@@ -385,13 +385,14 @@ function textOrB64(bytes) {
   }
 }
 
+function kvBudgetOf(kv) { try { return kv.st.budget; } catch { return null; } }
 async function meta(cfg, kv) {
   let g = null;
   try { g = JSON.parse((await kv.get("cfg.global", "text")) || "null"); } catch {}
   return json({
     service: "kvcache-esa", spec: "2026-12-25", namespace: cfg.namespace,
     consistency: "eventual", propagationSecondsMax: 300,
-    kvBudgetPerRequest: 8, nativeTtl: cfg.nativeTtl,
+    kvBudgetPerRequest: kvBudgetOf(kv), nativeTtl: cfg.nativeTtl,
     limits: { bodyMaxBytes: cfg.bodyMax, keyMaxBytes: 240, listPageMax: 200, batchPut: 5, batchGet: 6, batchDelete: 7 },
     opsModel: { create: 0, put: 1, get: 1, delete: 1, list: 1, pubRead: "0-1 (CDN cache)" },
     plan: g?.plan || "free (site plan, overseas only)",

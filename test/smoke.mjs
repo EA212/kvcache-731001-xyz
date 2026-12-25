@@ -44,6 +44,7 @@ const ENV = {
   KV_SIGNING_SECRET: "unit-test-secret-change-me",
   KV_ADMIN_TOKEN: "admin-token-1",
   KV_BODY_MAX: "65536",
+  KV_BUDGET: "8",   // 测试按 8 跑；线上默认 4（见 config.kvBudget）
 };
 
 const req = (method, path, { token, headers, body } = {}) => {
@@ -311,6 +312,7 @@ await t("自检端点 /healthz /meta / 不炸", async () => {
   assert.equal(b.status, 200);
   assert.equal(b.json.opsModel.put, 1);
   assert.equal(b.json.kvBudgetPerRequest, 8);
+  assert.equal(b.json.limits.bodyMaxBytes, 65536);
   const c = await run("GET", "/");
   assert.equal(c.status, 200);
 });

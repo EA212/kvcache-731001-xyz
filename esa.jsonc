@@ -1,12 +1,13 @@
 {
-  // ESA「函数和 Pages」项目配置（esa-cli / 控制台导入 GitHub 时自动读取）
-  "name": "kvcache-esa",
-  "entry": "src/index.js",          // 边缘函数入口（export default { fetch(request, context, env) }）
-  "installCommand": "",              // 零依赖，无需 npm install
-  "buildCommand": "",                // 不打包，直接上传源码（多文件由 CLI 自动 bundle 入口）
-  "assets": {
-    "directory": "public",           // 可选静态目录；纯 API 服务可留空后删除该项
-    "notFoundStrategy": "404Page"
-  },
-  "compatibilityDate": "2026-12-01"
+  // ESA「函数和 Pages」构建配置。官方规则（2026-11-23）：仓库内存在 esa.jsonc 时，
+  // 控制台「构建信息」里被它管理的项会失效，改配置必须改这个文件并推送分支。
+  // 优先级：esa.jsonc > 控制台；包管理器支持 npm / pnpm / yarn / cnpm / bun。
+  "name": "kvcache-731001-xyz",
+  "entry": "./dist/index.js",
+  "installCommand": "npm install",
+  "buildCommand": "npm run build"
+
+  // ★ 纯 API 站点故意味意不配置 assets：官方说明「同时配置了函数脚本与 assets.notFoundStrategy 时，
+  //   带 Sec-Fetch-Mode: navigate 的导航请求不会执行函数脚本」——浏览器直接打开 https://kvcache.731001.xyz/
+  //   会被静态兜底接管，我们的 API 落地页/健康检查就废了。将来要放文档站，再单独建项目或换子域名。
 }
