@@ -52,7 +52,8 @@ info:
        `expiration_ttl` / `expirationTtl` / `expiration` 三种拼法全部被静默忽略（`ttl=10s` 与 `ttl=60s`
        两轮复测，先确认键可读、超时后仍返回 200）。因此本 API 的 TTL 是**软过期**：额外写一枚 `m1.*` 信封
        记录到期时间（比值多活 300 秒）。⇒ `GET /v1/kv/{key}?full=1` 与列表会把它判为过期，
-       **但普通 `GET /v1/kv/{key}` 仍会返回已过期的值**；要真正释放存储必须 `DELETE`（见 `x-kv-ttl-note`）。
+       **但普通 `GET /v1/kv/{key}` 仍会返回已过期的值**；要真正释放存储必须 `DELETE`
+     （写响应里的 `softExpiresAt` / `ttlNote` 字段就是在提醒这件事）。
     3. **list 是尽力而为，不是账本**：索引是单个 KV 文档 `ix1.{store}`，攒批落盘（≥16 条或 ≥25 秒，`?sync=1` 强制）。
        同一 isolate 内刚写的键会内存合并，**跨 isolate 的后写会覆盖前写 → 列表可能少报**；
        真值永远以 `v1.*` 为准，精确枚举/对账只能靠控制面 OpenAPI `ListKvs`（见 `tools/janitor.mjs`）。
@@ -1130,7 +1131,9 @@ paths:
       security: [{ storeToken: [] }, { storeTokenOrAnon: [] }]
       responses:
         "200":
-          description: 值本体
+          description: |
+            值本体。**带 `?full=1` 时同样是 200，但正文换成 JSON 元信息视图**（`ObjectMetaView`，
+            值以 `Value` 结构编码）—— 不是 206，206/207 只出现在批量端点。
           headers:
             ETag: { $ref: '#/components/headers/ETag' }
             X-Kv-Size: { $ref: '#/components/headers/X-Kv-Size' }
@@ -1140,11 +1143,9 @@ paths:
           content:
             application/octet-stream:
               schema: { type: string, format: binary }
-        "206":
-          description: "元信息视图（带 `?full=1` 时返回 JSON，值以 `Value` 结构编码）"
-          content:
             application/json:
               schema: { $ref: '#/components/schemas/ObjectMetaView' }
+
         "304":
           description: "`If-None-Match` 命中 ETag（不回落数据，仍花 1 次 KV）"
         "403": { $ref: '#/components/responses/Error' }
@@ -1156,7 +1157,9 @@ paths:
       tags: [objects]
       operationId: headObject
       summary: 只 HEAD（1 次 KV；需要 r）
-      description: 与 GET 相同的判定与开销（实现内部仍是一次 range 0-0 读），响应只有头。
+      description: |
+        鉴权与判定路径与 GET 完全一致，代价同为 **1 次 KV**（实现里仍把值读出来再丢弃 body，
+        **不是 range 0-0 请求**，所以别指望 HEAD 更便宜；省的是下行流量）。
       security: [{ storeToken: [] }, { storeTokenOrAnon: [] }]
       responses:
         "200":
@@ -1290,19 +1293,22 @@ paths:
             application/octet-stream: { schema: { type: string, format: binary } }
             text/plain: { schema: { type: string } }
             image/*: { schema: { type: string, format: binary } }
-        "206":
-          description: "`?full=1` 时的元信息 JSON 视图"
-          content:
             application/json:
               schema: { $ref: '#/components/schemas/ObjectMetaView' }
-        "304": { description: "If-None-Match 命中" }
+        "304": { description: "If-None-Match 命中（仍会先读值算 ETag，花 1–2 次 KV）" }
+        "400":
+          description: "`request.invalid` —— 路径少一段（用法必须是 /v1/pub/{store}/{key}）或 store id 不合 `^[A-Za-z0-9_-]{4,20}$`"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         "403":
-          description: "store.private（未开公共读）或 bad store id"
+          description: "`store.private` —— 该 store 没开公共读"
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ErrorEnvelope' }
         "404": { $ref: '#/components/responses/Error' }
         "410": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/Error' }
 
   /{store}/{key}:
     get:
