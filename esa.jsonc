@@ -1,13 +1,17 @@
 {
-  // ESA「函数和 Pages」构建配置。官方规则（2026-11-23）：仓库内存在 esa.jsonc 时，
-  // 控制台「构建信息」里被它管理的项会失效，改配置必须改这个文件并推送分支。
-  // 优先级：esa.jsonc > 控制台；包管理器支持 npm / pnpm / yarn / cnpm / bun。
-  "name": "kvcache-731001-xyz",
-  "entry": "./dist/index.js",
-  "installCommand": "npm install",
-  "buildCommand": "npm run build"
+  // ESA「函数和 Pages」构建配置。官方规则（2026-11-23）：仓库存在 esa.jsonc 时，
+  // 控制台「构建信息」里被它管理的同名项不生效；改配置请改这个文件再推分支。
+  // 包管理器支持 npm / pnpm / yarn / cnpm / bun；installCommand/buildCommand 设为空字符串则跳过该步骤。
 
-  // ★ 纯 API 站点故意味意不配置 assets：官方说明「同时配置了函数脚本与 assets.notFoundStrategy 时，
-  //   带 Sec-Fetch-Mode: navigate 的导航请求不会执行函数脚本」——浏览器直接打开 https://kvcache.731001.xyz/
-  //   会被静态兜底接管，我们的 API 落地页/健康检查就废了。将来要放文档站，再单独建项目或换子域名。
+  // 函数入口 = npm run build（esbuild）生成的单文件：纯 ASCII、无裸 import、运行时零依赖，
+  // 因此云端不需要安装/构建，最抗构建环境差异。
+  // 改了 src/*.js 后本地执行：npm run build && node test/entry-smoke.mjs && git push
+  "name": "kvcache-731001-xyz",
+  "entry": "./src/entry.js",
+  "installCommand": "",
+  "buildCommand": ""
+
+  // ★ 刻意不配 assets：官方说明「同时配置了函数脚本与 assets.notFoundStrategy 时，
+  //   带 Sec-Fetch-Mode: navigate 的导航请求不会触发函数脚本」——纯 API 站点配了静态兜底，
+  //   浏览器直接打开 / 就拿不到本服务的落地页与 /healthz。
 }

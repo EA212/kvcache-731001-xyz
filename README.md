@@ -54,7 +54,7 @@ src/tokens.js  自签 HMAC 令牌（签发/验签/轮换/封禁）
 src/mime.js    安全 MIME 白名单
 src/config.js  函数变量 → 配置；统一错误信封
 test/smoke.mjs  24 项回归（Node 22 + EdgeKV 桩，断言含「每请求 KV 调用次数」）
-test/dist-smoke.mjs 对打包产物 dist/index.js 跑同一套断言
+test/entry-smoke.mjs 对提交进仓库的产物 src/entry.js 跑同一套断言
 tools/kvcli.mjs 零依赖命令行客户端 / SDK 样例
 tools/janitor.mjs 控制面（OpenAPI：ListKvs 审计、索引重建、孤儿 GC、写 cfg.global）
 PLAN.md         规划表（T0-x = P0，T1-x = P1）
@@ -89,13 +89,16 @@ esa.jsonc kv.json  项目配置与本地调试 mock
 
 ```jsonc
 {
-  "name": "kvcache-731001-xyz",     // 部署到哪个项目；不存在则自动建
-  "entry": "./dist/index.js",       // 真正执行的文件 = esbuild 打包后的单文件入口
-  "installCommand": "npm install",  // 装 esbuild（唯一的 devDependency）
-  "buildCommand": "npm run build"   // esbuild 打包 src/*.js → dist/index.js
-  // 刻意不写 assets：避免 notFoundStrategy 抢走浏览器导航请求，导致函数不执行
+  "name": "kvcache-731001-xyz",   // 部署到哪个项目；不存在则自动创建
+  "entry": "./src/entry.js",      // 真正执行的文件：esbuild 产物（25.8KB，纯 ASCII，无裸 import）
+  "installCommand": "",           // 空字符串 = 跳过安装
+  "buildCommand": ""              // 空字符串 = 跳过构建 → 云端零依赖，最抗环境差异
+  // 刻意不写 assets：见上表，避免 notFoundStrategy 抢走浏览器导航请求导致函数不执行
 }
 ```
+
+> 产物 `src/entry.js` **随源码一起提交**。改完 `src/*.js` 必须本地重新生成再推：
+> `npm run check`（= 跑源码测试 → esbuild 打包 → 用同一套断言跑产物）→ `git push`
 
 页面上仍要你亲手填/确认的项：
 
@@ -104,12 +107,12 @@ esa.jsonc kv.json  项目配置与本地调试 mock
 | 项目名称 | `kvcache-731001-xyz` | 小写字母开头、只含小写字母/数字/连字符、长度 ≥2 |
 | 生产分支 | `main` | 推 main 即自动构建 + 自动部署到生产环境 |
 | 非生产分支构建 | **关闭**（想留 PR 预览再开） | 开启后非生产分支只构建、不自动部署 |
-| 安装命令 | `npm install`（esa.jsonc 已写同值，可留空由文件接管） | 支持 npm/pnpm/yarn/cnpm/bun |
-| 构建命令 | `npm run build`（同上） | 空字符串 = 跳过构建 |
+| 安装命令 | **留空**（esa.jsonc 里是 `""`，会被跳过） | 若你要走云端构建，改 `npm install esbuild` |
+| 构建命令 | **留空**（同上） | 若走云端构建：`npx esbuild src/index.js --bundle --format=esm --external:node:crypto --outfile=src/entry.js` |
 | 根目录 | `/` | 单仓单项目，不是 monorepo |
-| 静态资源目录 | **留空** | 见上表第 4 行；填了会遮蔽导航请求 |
-| 函数文件路径 | `./dist/index.js` | 由 esa.jsonc 的 `entry` 决定 |
-| Node.js 版本 | `26.x`（保持默认） | 只是**构建**用的版本；运行环境是 V8 Isolate（ES6）。`package.json` 里已写 `engines.node: "26"`，优先级更高 |
+| 静态资源目录 | **留空** | 纯 API：填了且配 notFoundStrategy 会抢走导航请求 |
+| 函数文件路径 | `./src/entry.js` | 由 esa.jsonc 的 `entry` 决定，页面上改不动 |
+| Node.js 版本 | `26.x`（保持默认即可） | 只影响**构建机**；运行环境是 V8 Isolate + ES6。本方案零构建，基本用不上 |
 | 环境变量 | 留空 | 构建期变量（`process.env`），运行期密钥用下面的「函数变量」 |
 
 ### 4.3 函数变量（项目详情 → 构建信息 → 函数变量；**键创建后不可改**；改值需重新发布版本才生效；总数/容量 16 KB）

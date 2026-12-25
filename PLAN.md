@@ -110,6 +110,7 @@
 | T0-3 | 自签 HMAC 令牌，鉴权零 KV（原 T3） | `src/tokens.js` + `index.js auth()` | 「创建 store 不产生任何 KV 调用」「坏签名 401（0 次 KV）」 | 0 |
 | T0-4 | 索引单文档 + 惰性攒批写回（原 T4/M9） | `src/store.js` `trackWrite/flushIndex/maybeFlushIndex` | 「连续写 5 次不产生索引调用」「`?sync=1` 落盘后模拟 isolate 丢失仍可列出」 | 写 1 / list 1 |
 | T0-4b | 新增：预算可调 `KV_BUDGET`（默认 4，因官方「子请求 4」与「KV ≤10」口径打架），纯 API 站点不配 assets/notFoundStrategy | `src/config.js` `src/index.js` `esa.jsonc` | 新增构建产物用例 `test/dist-smoke.mjs` → 24 passed | 写 1 / 读 1 |
+| T0-4b | 新增：函数变量 `KV_BUDGET`（默认 4）、`esa.jsonc` 只留 name/entry/install/build 且后两者空串、提交 esbuild 产物 `src/entry.js`（25.8KB 纯 ASCII 自包含）、删除 public/ 与 assets 配置、预算改为读变量 | `src/config.js` `src/index.js` `esa.jsonc` `tools/build.mjs` | `node tools/build.mjs` 三项自检 + `test/entry-smoke.mjs` 24 passed | 写 1 / 读 1 |
 | T0-5 | 移除限流/熔断/配额账本（原 T5、M4/M11） | 删除 `us.*`、`account/flushUsage`、令牌桶；`err.limited` 取消 | 全仓 `grep "us."` 无命中；测试内断言写路径 KV=1 | — |
 | T0-6 | 异常一律 JSON 信封，绝不 599（原 T0-8/M5） | `index.js` 顶层 catch + `config.errorResponse` | 「平台错误码透传为 429（而不是 599）」「KV 抛错 → 502」 | — |
 | T0-7 | batch 收敛（原 T11/M6） | `index.js batch()`：batchPut≤5、batchGet≤6、batchDelete≤7 | 「batchPut/batchGet 预算可控」（≤5 / ≤4） | — |

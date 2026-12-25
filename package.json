@@ -5,13 +5,16 @@
   "type": "module",
   "description": "AwesomeKV 语义的 KV over HTTP 服务，运行在阿里云 ESA 边缘函数 + Edge KV（站点免费套餐）",
   "scripts": {
-    "build": "esbuild src/index.js --bundle --format=esm --target=es2022 --external:node:crypto --outfile=dist/index.js",
+    "build": "node tools/build.mjs",
+    "build:raw": "esbuild src/index.js --bundle --format=esm --target=es2022 --external:node:crypto --outfile=dist/index.js",
     "test": "node test/smoke.mjs",
+    "test:dist": "node test/dist-smoke.mjs",
+    "test:entry": "node test/entry-smoke.mjs",
+    "check": "node test/smoke.mjs && node tools/build.mjs && node test/entry-smoke.mjs",
     "dev": "esa-cli dev",
     "commit": "esa-cli commit",
     "deploy": "esa-cli deploy",
-    "janitor": "node tools/janitor.mjs",
-    "test:dist": "node test/dist-smoke.mjs"
+    "janitor": "node tools/janitor.mjs"
   },
   "engines": {
     "node": "26"

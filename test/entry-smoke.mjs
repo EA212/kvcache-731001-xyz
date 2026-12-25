@@ -37,7 +37,7 @@ globalThis.EdgeKV = class {
   async delete(key) { calls++; return mem.delete(key); }
 };
 
-const { default: handler } = await import("../dist/index.js");
+const { default: handler } = await import("../src/entry.js");
 
 const ENV = {
   KV_NAMESPACE: "kvcache",

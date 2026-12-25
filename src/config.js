@@ -29,10 +29,10 @@ export class ApiError extends Error {
 
 export function readConfig(env = {}) {
   const g = (k) => { try { return env?.[k]; } catch { return undefined; } };
-  const ns = String(g("KV_NAMESPACE") || NAMESPACE);
-  if (!/^[A-Za-z0-9_-]{1,64}$/.test(ns)) throw new ApiError(500, "config.namespace", "KV_NAMESPACE invalid");
-  const nsBytes = new TextEncoder().encode(ns);
-  if (nsBytes.length > 42) throw new ApiError(500, "config.namespace", "KV_NAMESPACE too long");
+  // ★ namespace 必须已在「ESA 控制台 → 边缘计算和 AI → KV 存储」里创建好；
+  //   边缘函数内不能创建存储空间，写不存在的 namespace 会在第一次 put 时失败（表现为 put 抛异常并 reject）。
+  const ns = String(g("KV_NAMESPACE") || NAMESPACE).trim();
+  if (!/^[A-Za-z0-9_-]{1,32}$/.test(ns)) throw new ApiError(500, "config.namespace", "KV_NAMESPACE invalid (letters/digits/_/-, <=32)");
   const num = (v, d) => (Number.isFinite(Number(v)) && v !== "" && v != null ? Number(v) : d);
   const bool = (v, d) => (v == null ? d : String(v) !== "false");
   return {
