@@ -5,19 +5,39 @@
  * 代码里读到的仍是明文。变量随版本绑定：改完必须重新 commit/deploy 才生效，
  * 因此**能热改的业务开关放 KV 的 cfg.global**（由控制面用 OpenAPI PutKv 写），函数变量只放密钥。
  *
- * 需要配置的变量：
+ * 变量清单（T9 复核后的结论：**只需要配 2 个**，其余留空即取代码默认值）
+ *
+ *   ── 必配（勾"加密存储"）────────────────────────────────────────────
+ *   KV_SIGNING_SECRET    签 store 令牌的主密钥。泄露 = 任何人可伪造令牌读写整个 namespace
+ *                        kid 映射：kid1=本值，kid2=KV_SIGNING_SECRET_PREV，kid3=KV_SIGNING_SECRET_2
+ *   KV_ADMIN_TOKEN       管理令牌（/debug/echo、/debug/kv、janitor 动作用）
+ *
+ *   ── 轮换期临时（用完即删，别忘了再发布一版）─────────────────────────
+ *   KV_SIGNING_SECRET_PREV  旧密钥，轮换过渡期继续接受老令牌
+ *
+ *   ── 可不配（有代码默认值；填了非数字/0 也回落默认）─────────────────
  *   KV_NAMESPACE         默认 "kvcache"（必须先在控制台/OpenAPI CreateKvNamespace 建好）
- *   KV_SIGNING_SECRET    必填，签 store 令牌（泄露=可伪造令牌）
- *   KV_SIGNING_SECRET_2  可选，轮换期同时接受旧令牌
- *   KV_ADMIN_TOKEN       可选，/debug/echo 与管理动作用
- *   KV_BLOCKED_STORES    可选，逗号分隔的封禁 store id
- *   KV_REQUIRE_AUTH      可选，默认 true；false = 退化为上游 AwesomeKV 的无鉴权模式
- *   KV_SELF_SERVICE      可选，默认 true；false = 关闭自助建号
- *   KV_NATIVE_TTL        可选，默认 true（用 expiration_ttl）；false = 走软过期（多 1 次 m1 写）
- *   KV_BODY_MAX          可选，默认 262144（256KB）
+ *   KV_BLOCKED_STORES    默认空；逗号分隔的封禁 store id（填 "null"/"none"/空 均视为空）
+ *   KV_REQUIRE_AUTH      默认 true；false = 退化为上游 AwesomeKV 的无鉴权模式（落 anonStore）
+ *   KV_SELF_SERVICE      默认 true；false = 关闭自助建号
+ *   KV_NATIVE_TTL        默认 true（用 expiration_ttl）；false = 软过期（多 1 次 m1 写）
+ *   KV_BODY_MAX          默认 262144（256KB），硬上限 1.8MB
+ *   KV_BUDGET            默认 8，见 DEFAULT_KV_BUDGET 注释
+ *   KV_PUB_CACHE / KV_PUB_TTL  公共读边缘缓存开关与 TTL（默认 on / 60s，仅 /v1/pub/*）
+ *   KV_ANON_STORE        默认 "s_anon00"，无鉴权模式下的 store 前缀
  */
 
 export const NAMESPACE = "kvcache";
+
+/**
+ * T8：KV 预算的**唯一真源**（此前 config.js:55 与 store.js:15 各写一份 4，控制台再叠一层 8）
+ *
+ * 官方口径（计费说明 2026-11-23）：免费版**单次函数调用 KV 请求数 ≤ 10 次**，Fetch ≤ 10 次。
+ * 取 8 而不是 10：索引写回（1 读 + 1 写）必须留在预算内，否则一次普通 PUT 会因收尾写不下而半途中断。
+ * → 删掉函数变量 KV_BUDGET 时行为不变（这是"只留 2 个密钥变量"的前提）。
+ */
+export const DEFAULT_KV_BUDGET = 8;
+export const KV_BUDGET_PLATFORM_MAX = 10;
 
 export class ApiError extends Error {
   constructor(status, code, message) {
@@ -50,9 +70,14 @@ export function readConfig(env = {}) {
     selfService: bool(g("KV_SELF_SERVICE"), true),
     nativeTtl: bool(g("KV_NATIVE_TTL"), true),
     bodyMax: Math.min(1_800_000, Math.max(1024, num(g("KV_BODY_MAX"), 256 * 1024))),
-    // 官方两处口径不同：计费页「免费版 KV 请求数 ≤10 次」；函数和Pages 使用限制「子请求数量 4 个」。
-    // 取保守值，可用函数变量 KV_BUDGET 调整（1–10）。
-    kvBudget: Math.min(10, Math.max(1, num(g("KV_BUDGET"), 4))),
+    // ★ T8：单次调用的 KV 次数预算——唯一真源 DEFAULT_KV_BUDGET
+    //   官方《计费说明》(2026-11-23)：免费版单次函数调用 KV ≤10 次；取 8 是给索引写回留余量
+    //   填 0 / 负数 / 非数字 → 回落默认（"0" 不可能是本意，落到 1 会让所有写接口立刻废掉）
+    //   填 >10 → clamp 到平台硬限 10
+    kvBudget: (() => {
+      const b = num(g("KV_BUDGET"), DEFAULT_KV_BUDGET);
+      return b >= 1 ? Math.min(KV_BUDGET_PLATFORM_MAX, b) : DEFAULT_KV_BUDGET;
+    })(),
     // 边缘缓存（内置 Cache API）：只作用于 /v1/pub/*，0 条站点规则即可，见 store.js 注释
     pubCache: bool(g("KV_PUB_CACHE"), true),
     pubCacheTtl: Math.min(86400, Math.max(10, num(g("KV_PUB_TTL"), 60))),

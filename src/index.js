@@ -16,7 +16,8 @@
  *   POST   /v1/stores             签发 store 令牌（0 次 KV：自签 HMAC）
  *   GET    /v1/stores/me          解析令牌（0）
  *   POST   /v1/stores/me/public   开/关公共读（1 写）
- *   DELETE /v1/stores/me          分批清空（1 读 + ≤6 删，可重入）
+ *   DELETE /v1/stores/me          分批清空（需 caps w 或 a；1 索引读 + N 删 + ≤2 收尾，N 由预算推导）
+ *                               返回 removed/remaining/attempted/total + failed[](永久失败,orphan) + retrying[](瞬时)
  *   PUT    /v1/kv/{key}           写（1）      ?ttl= &sync=1 立即落索引
  *   GET    /v1/kv/{key}           读（1）      ?full=1 连元信息一起读（2）
  *   HEAD   /v1/kv/{key}           同上不带体（1）
@@ -28,7 +29,7 @@
  *   GET    /debug/echo            管理令牌：回显请求头（用于确认客户端真实 IP 头）
  */
 import { ApiError, CORS, errorResponse, json, readConfig } from "./config.js";
-import { b64url, etagOf, randomId, utf8 } from "./codec.js";
+import { CodecError, b64url, etagOf, randomId, utf8 } from "./codec.js";
 import { can, issue, verify } from "./tokens.js";
 import {
   KvError, deleteValue, edgeAvailable, edgeGet, edgePut, flushIndex, isPublic, listKeys, makeKv,
@@ -56,9 +57,11 @@ export default {
       return res;
     } catch (e) {
       // T0-8：任何异常都必须变成 JSON 响应 —— 否则 ESA 返回 599 并回落兜底源站
-      const api = e instanceof ApiError || e instanceof KvError
-        ? e
-        : new ApiError(502, "platform.kv_error", String((e && e.message) || e));
+      let api;
+      if (e instanceof ApiError || e instanceof KvError) api = e;
+      // T13：编址层的失败（空 key / 超长 key / 非法 base64）是**客户端错误**，绝不能冒成 502
+      else if (e instanceof CodecError) api = new ApiError(400, e.code || "request.invalid", String(e.message || "bad key"));
+      else api = new ApiError(502, "platform.kv_error", String((e && e.message) || e));
       if (api.ops == null && kv) api.ops = kv.st.ops;        // T5：5xx 也要能回答"这次烧了几次 KV"
       return errorResponse(api, reqId);
     }
@@ -198,7 +201,10 @@ async function data(request, url, kv, cfg) {
 
   // 集合类：list / 批处理
   if (url.pathname === "/v1/kv" || url.pathname === "/v1/kv/") {
-    if (request.method !== "GET") throw new ApiError(405, "request.method", "GET to list");
+    // T13：集合路径只支持 GET 列表；写请求打到这里 = 漏拼 key，给可诊断的 400 而不是 "GET to list"
+    if (request.method !== "GET") {
+      throw new ApiError(400, "request.empty_key", `${request.method} 需要一个 key：/v1/kv/{key}（集合路径 /v1/kv 只支持 GET 列表）`);
+    }
     // T3：列表 = 读（key 名本身就是数据），缺 r 一律拒绝；否则只写令牌可先枚举再走 :batchGet 拖库
     if (!can(claims.caps, "r") && !claims.anon) throw new ApiError(403, "auth.scope_denied", 'token lacks cap "r"');
 
@@ -431,7 +437,7 @@ async function pub(request, url, kv, cfg, rest) {
   if (!(await isPublic(store, kv))) throw new ApiError(403, "store.private", 'store public read is off (POST /v1/stores/me/public {"on":true})');
 
   const r = await readValue(kv, store, key, { full: url.searchParams.get("full") === "1" });
-  if (!r.found) throw new ApiError(r.expired ? 410 : 404, r.expired ? "kv expired" : "kv.not_found", "no public value");
+  if (!r.found) throw new ApiError(r.expired ? 410 : 404, r.expired ? "kv.expired" : "kv.not_found", "no public value");
 
   const headers = {
     ...CORS,
@@ -519,6 +525,14 @@ async function meta(cfg, kv) {
       batchGet: Math.max(0, cfg.kvBudget),
       batchDelete: Math.min(7, Math.max(0, Math.floor((cfg.kvBudget - FLUSH_COST) / 1))),
       batchCostModel: { flushIndex: FLUSH_COST, perPut: "1（带 meta 或非原生 TTL 时 2）", perGet: 1, perDelete: 1 },
+      // T10：显式广播我们对物理键字符集的依赖（平台哪天收紧校验，这里就是排查入口）
+      keyCharset: {
+        userKeysAccepted: "任意 UTF-8（≤240B）",
+        physical: `[A-Za-z0-9_-] + 分隔符 "."`,
+        maxBytes: 512,
+        dependsOn: 'platform accepts "." as a key char (observed OK in production namespace)',
+        ref: "src/codec.js 头注释 / PLAN V-2",
+      },
     },
     opsModel: { create: 0, put: 1, get: 1, delete: 1, list: 1, pubRead: "0-1 (CDN cache)" },
     plan: g?.plan || "free (site plan, overseas only)",
@@ -528,8 +542,11 @@ async function meta(cfg, kv) {
 
 /**
  * GET /debug/kv?step=write&ttl=5   → 写探针键（带 expiration_ttl）并立刻读回
- * GET /debug/kv?step=read          → 隔几秒再读：键没了 = 原生 TTL 生效；还在 = 不生效
+ * GET /debug/kv?step=read          → 隔 ttl+几秒 再读：键没了 = 原生 TTL 生效；还在 = 不生效
  * 同时验证 KV 存储空间是否已创建（没建会在 put 时报错）
+ *
+ * ★ T7：探针值里带 {at,ttl}，read 步骤回传 elapsed → 结论可量化，不再是"你自己数秒"
+ * ★ 探针键名只用 [A-Za-z0-9_]，不掺 `.`（见 codec.js 注释 / PLAN V-2 的字符集口径）
  */
 async function debugKv(request, url, kv, cfg) {
   const token = bearerFor(request);
@@ -537,14 +554,30 @@ async function debugKv(request, url, kv, cfg) {
   if (!cfg.adminToken || token !== cfg.adminToken) throw new ApiError(403, "auth.scope_denied", "admin only");
   const step = url.searchParams.get("step") || "write";
   const ttl = Math.max(1, Number(url.searchParams.get("ttl")) || 5);
-  const k = "__probe__." + Date.now();
+  const PROBE = "__probe__last";
   if (step === "read") {
-    const v = await kv.get("__probe__last", "text");
-    return json({ step, exists: v !== undefined && v !== null, verdict: v == null ? "原生 TTL 生效（键已自动过期）" : "原生 TTL 未生效，请设 KV_NATIVE_TTL=false", key: "__probe__last", kvOps: kv.st.ops });
+    const v = await kv.get(PROBE, "text");
+    let at = 0, wroteTtl = null;
+    try { const o = JSON.parse(v); at = o.at || 0; wroteTtl = o.ttl ?? null; } catch {}
+    const elapsed = at ? Math.round((Date.now() - at) / 1000) : null;
+    const exists = v !== undefined && v !== null;
+    return json({
+      step, exists, elapsedSeconds: elapsed, ttlRequested: wroteTtl, key: PROBE, kvOps: kv.st.ops,
+      verdict: exists
+        ? (wroteTtl && elapsed != null && elapsed > wroteTtl
+            ? `✗ 原生 TTL 未生效：请求 ${wroteTtl}s，已过 ${elapsed}s 键仍在 → 代码默认应改 KV_NATIVE_TTL=false（软过期）`
+            : `时间还没到（请求 ${wroteTtl}s / 已过 ${elapsed}s），请再等一会儿读`)
+        : `✓ 原生 TTL 生效：请求 ${wroteTtl}s，已过 ${elapsed}s 键已自动消失`,
+    });
   }
-  await kv.put("__probe__last", "x", { ttl });
-  const back = await kv.get("__probe__last", "text");
-  return json({ step: "write", namespace: cfg.namespace, wrote: true, readBack: back !== undefined, ttlRequested: ttl, verdict: `若 ${ttl}s 后 step=read 显示 exists=false → expiration_ttl 有效`, key: "__probe__last", kvOps: kv.st.ops, tip: "若本请求报错 InvalidNameSpace.NotFound，说明控制台还没建该存储空间" });
+  await kv.put(PROBE, JSON.stringify({ at: Date.now(), ttl, note: "kvcache-esa TTL probe" }), { ttl });
+  const back = await kv.get(PROBE, "text");
+  return json({
+    step: "write", namespace: cfg.namespace, wrote: true, readBack: back !== undefined, ttlRequested: ttl,
+    verdict: `请在 ${ttl + 5}s 后调 GET /debug/kv?step=read；exists=false → expiration_ttl 有效`,
+    key: PROBE, kvOps: kv.st.ops,
+    tip: "若本请求报错 InvalidNameSpace.NotFound，说明控制台还没建该存储空间；若报 config.native_ttl_invalid，说明运行时不接受第三个参数",
+  });
 }
 
 function bearerFor(request) {

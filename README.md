@@ -37,10 +37,11 @@
 | `HEAD` / `DELETE` | **1** | |
 | `GET /v1/kv?prefix=` | **1** | 单文档索引 `ix1.{store}`，自动合并本 isolate 未落盘的写 |
 | `?sync=1` | +2 | 立刻把索引落盘（跨 isolate 可见） |
-| `POST /v1/kv:batchPut` ×3 | ≤5 | 3 写 + 索引读/写各 1 |
-| `POST /v1/kv:batchGet` ×3 | ≤4 | |
+| `POST /v1/kv:batchPut` ×3 | ≤5 | 3 写 + 索引读/写各 1；条数由预算推导，装不下先 400（0 写） |
+| `POST /v1/kv:batchGet` ×3 | ≤4 | 预算不足返回 **206 + truncated**，不再中途 503 |
+| `DELETE /v1/stores/me` | ≤6/轮 | 需 `w`/`a`；每轮 `removed/remaining/attempted/total`；瞬时失败进 `retrying[]`（保留记账），永久失败进 `failed[]`+`orphan` 并摘账 → **不会 remaining 永不动** |
 | `GET /v1/pub/{store}/{k}` | ≤2 → **CDN 命中 0** | 公共读开关也有 60s 内存缓存 |
-| 预算硬顶 | 8 | 免费版单次调用 ≤10，超预算早退并返回可重试错误 |
+| 预算默认 | **8** | 唯一真源 `config.DEFAULT_KV_BUDGET`；官方口径免费版单次调用 KV ≤10（计费说明 2026-11-23）。超预算 → **429 + Retry-After + x-kv-ops + 原文 message**（不是含糊的 503） |
 
 对免费套餐的实际意义：**写单价约为读的 9 倍**（0.7 元/百万次 vs 6.5 元/百万次 PUT/DELETE/LIST），把 PUT 从「值+索引读+索引写」=3 次压到 1 次，写成本直接降到 1/3。
 
@@ -77,7 +78,7 @@ esa.jsonc kv.json  项目配置与本地调试 mock
 ### 4.1 前置（一次性）
 
 1. ESA 控制台 → **边缘计算和 AI → KV 存储 → 创建存储空间**：名字 `kvcache`
-   （ER 代码里不能创建 namespace；免费站点套餐下边缘存储是按量付费，先去「费用中心」设额度预警）。
+   （ER 代码里不能创建 namespace；免费版 KV namespace 数量 = 1、单 namespace 容量 1024 MB，边缘存储与函数请求共用套餐 Credits，先在控制台看额度余量而不是费用中心）。
 2. **Edge KV 存储空间（namespace）必须手动先建**：ESA 控制台 → 「边缘计算和 AI」→「KV 存储」→ 创建存储空间，
    名称 `kvcache`（要和函数变量 `KV_NAMESPACE` 完全一致）。原因：ER 内置 API 只能读写已存在的
    存储空间，**不能在函数里创建 namespace**（创建属于控制面：控制台 / OpenAPI `CreateKvNamespace`）。
@@ -191,8 +192,11 @@ curl -sI $KV_BASE/v1/kv/greeting -H "authorization: Bearer $KV_TOKEN" | grep -i 
 - **不提供 CAS/事务**：`If-None-Match: *` 只在同一 isolate 的短窗口内尽力而为。
 - **list 是尽力而为**：索引攒批落盘（≥16 条或 ≥25 秒），换 isolate 后可能看不到刚写的 key；需要立刻可见就带 `?sync=1`。真值始终以 `v1.*` 为准，孤儿/一致性由 `tools/janitor.mjs` 用 OpenAPI `ListKvs` 对账。
 - **Content-Type 由 key 扩展名决定**（同上游）；要自定义请带 `X-KV-Meta`（+1 次写）。
-- **单请求 ≤8 次 KV**：批量端点因此限制 batchPut ≤5、batchGet ≤6（超出截断并回报已处理项）。
-- 免费套餐无 SLA、不支持大流量业务、超额度直接停服（站点免费套餐的 KV 是按量计费，请自己看账单+设额度预警）。
+- **单请求默认预算 8 次 KV**（`config.DEFAULT_KV_BUDGET`，官方上限 10）：批量条数**由预算推导**而不是写死常数——
+  写侧 `floor((budget-ops-2)/单条成本)`，读侧 `budget-ops`。装不下一条 → **400** `request.batch_over_budget`，绝不"先写一半再炸"。
+- **caps 是硬边界**：读值/列表/`:batchGet` 需要 `r`；写/删/批量写需要 `w`；开公共读需要 `p`；
+  `DELETE /v1/stores/me`（清空）需要 **`w` 或 `a`**——只发 `r` 的集成方**不能删库**。全部判定 0 次 KV 早退。
+- 免费套餐（计算 AI 订阅免费版）**无 SLA、不支持大流量业务**：0 元/月 + 每月 **100 Credits**，构建/边缘函数请求/KV 读写/存储共享同一份额度；**Credits 用尽即停服，不会自动转按量**（官方《计费说明》2026-11-23）。所以运维要看的是「套餐 Credits 余量」而不是账单金额 —— 想避免停服就升高级版，想省钱就压 KV 调用次数（写单价是读的 9 倍）。
 
 ## 7. 状态
 

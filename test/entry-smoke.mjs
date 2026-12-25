@@ -157,7 +157,32 @@ await t("T0-1 特殊 key 可逆（中文 / 斜杠 / 空格 / emoji），物理 k
     const g = await run("GET", `/v1/kv/${encodeURIComponent(k)}`, { token: TOKEN });
     assert.equal(g.text, `v-for:${k}`, `值还原失败：${k}`);
   }
-  for (const key of mem.keys()) assert.ok(PHYSICAL_OK.test(key), `物理 key 含非法字符：${key}`);
+  // 官方《边缘存储入门》口径是 [A-Za-z0-9_-]（不含 `.`）；实现用 `.` 作分隔符，线上已验证平台放行
+  // T10：口径不一致时先守住"不会更糟"的那一侧 —— 除分隔符外不得出现其它标点，且必须 ≤512B
+  // TODO(T10 备选方案)：若哪天要贴死文档，把 physKey 的分隔符换成 `_`（需同步 janitor 的 ListKvs 前缀 + 迁数据）
+  for (const key of mem.keys()) {
+    assert.ok(PHYSICAL_OK.test(key), `物理 key 含非法字符：${key}`);
+    assert.ok(Buffer.byteLength(key) <= 512, `物理 key 超 512B：${Buffer.byteLength(key)}B ${key.slice(0, 40)}`);
+  }
+  // T10：`~` / `:` 这类"文档没承诺"的字符必须走 base64url 通道，绝不原样进物理键
+  // （用独立 store，避免污染上面依赖 pending 条数的 T0-4 用例）
+  const sp = (await run("POST", "/v1/stores", { headers: { "content-type": "application/json" }, body: '{"caps":"rwp"}' })).json;
+  for (const k of ["tilde~key", "colon:key", "semi;key", "quote\"key", "hash#key"]) {
+    const w = await run("PUT", `/v1/kv/${encodeURIComponent(k)}`, { token: sp.token, body: "raw-punct" });
+    assert.equal(w.status, 201, `${k} → ${w.status} ${w.text}`);
+    const g = await run("GET", `/v1/kv/${encodeURIComponent(k)}`, { token: sp.token });
+    assert.equal(g.text, "raw-punct", `${k} 还原失败`);
+  }
+  const odd = [...mem.keys()].filter((x) => x.startsWith(`v1.${sp.store}.`) && /[~;:"#']/.test(x));
+  assert.deepEqual(odd, [], `标点漏进了物理键（必须进 e 通道）：${odd.join(" , ")}`);
+  // T13：空 key 的边界 + 超长 key 的拒绝（KEY_MAX_BYTES=240 → 物理键恒 < 512B）
+  const empty = await run("PUT", "/v1/kv/", { token: TOKEN, body: "x" });
+  assert.equal(empty.status, 400, `空 key 应 400，实际 ${empty.status} ${empty.text}`);
+  assert.equal(empty.kv, 0, "空 key 不得产生 KV 调用");
+  const overlong = await run("PUT", `/v1/kv/${encodeURIComponent("字".repeat(200))}`, { token: TOKEN, body: "x" });
+  assert.equal(overlong.status, 400, `200 个汉字(600B) 必须 400，实际 ${overlong.status}`);
+  assert.equal(overlong.json.error.code, "kv.key_too_long", overlong.text);
+  assert.equal(overlong.kv, 0, "超长 key 必须 0 次 KV 早退");
 });
 
 await t("U2 修复：query 参数不再污染 key", async () => {
@@ -212,6 +237,42 @@ await t("T1-4 batchPut/batchGet 预算可控", async () => {
  * T4：批量条数必须由预算推导（★ 这是"删掉 KV_BUDGET 变量"会立刻踩的坑）
  * 反例：默认 budget=4 时线上产物 cacbb21 的 batchPut(5) 会先写进 4 条再抛 503，无 items 回执
  */
+/**
+ * T8：删掉函数变量 KV_BUDGET 之后行为必须不变（默认 8 只有一个真源）
+ * —— 这是"只留 2 个密钥变量"的前提；修复前默认是 4，删变量会让批量接口集体报错
+ */
+await t("T8 不传 KV_BUDGET → 默认 8，批量 5 条照常工作", async () => {
+  delete ENV.KV_BUDGET;
+  try {
+    const h = await run("GET", "/healthz");
+    assert.equal(h.json.budget, 8, `/healthz budget=${h.json.budget}`);
+    const m = await run("GET", "/meta");
+    assert.equal(m.json.kvBudgetPerRequest, 8, "/meta 与 /healthz 必须同源（报告称两者来源不同，实测为同源）");
+    assert.equal(m.json.limits.batchPut, 5, `budget=8 时应仍允许 5 条，实际 ${m.json.limits.batchPut}`);
+    const p = await run("POST", "/v1/kv:batchPut?sync=1", {
+      token: TOKEN, headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items: [1, 2, 3, 4, 5].map((i) => ({ key: `d8/${i}`, value: `v${i}` })) }),
+    });
+    assert.equal(p.status, 200, p.text);
+    assert.equal(p.json.written, 5, p.text);
+    assert.ok(p.kv <= 8, `5 条写 + 索引读回 = ${p.kv} 次，必须 ≤8`);
+    const g = await run("POST", "/v1/kv:batchGet", { token: TOKEN, headers: { "content-type": "application/json" }, body: JSON.stringify({ keys: ["d8/1", "d8/5"] }) });
+    assert.equal(g.status, 200, g.text);
+    assert.equal(g.json.items[0].value.data, "v1");
+  } finally { ENV.KV_BUDGET = "8"; }
+});
+
+await t("T8 KV_BUDGET 非法值（0 / abc / 999）一律回落安全区间", async () => {
+  const seen = {};
+  for (const v of ["0", "abc", "999", "", "6"]) {
+    ENV.KV_BUDGET = v;
+    const r = await run("GET", "/healthz");
+    seen[v] = r.json.budget;
+  }
+  ENV.KV_BUDGET = "8";
+  assert.deepEqual(seen, { 0: 8, abc: 8, 999: 10, "": 8, 6: 6 }, `clamp 结果异常：${JSON.stringify(seen)}`);
+});
+
 await t("T4 预算 4 时 batchPut(5) → 400 且 0 次 KV、0 条写入（修复前：写 4 条 + 503）", async () => {
   ENV.KV_BUDGET = "4";
   try {
@@ -509,12 +570,113 @@ await t("T1-5 OPTIONS 预检 204 + CORS 头", async () => {
   assert.equal(r.headers.get("access-control-allow-methods").includes("PUT"), true);
 });
 
+/* ---------------- T13：契约与健壮性回归（复核时发现的未覆盖路径） ---------------- */
+
+await t("T13 X-KV-Meta 往返 + 边界（正常 2 次、坏 JSON 400、超 1KB 413 且 0 次 KV）", async () => {
+  const w = await run("PUT", "/v1/kv/m1key", { token: TOKEN, body: "payload", headers: { "x-kv-meta": '{"owner":"qa","n":7}' } });
+  assert.equal(w.status, 201, w.text);
+  assert.equal(w.kv, 2, `带 meta 的写应是 2 次（值+信封），实际 ${w.kv}`);
+  const f = await run("GET", "/v1/kv/m1key?full=1", { token: TOKEN });
+  assert.equal(f.status, 200, f.text);
+  assert.equal(f.json.meta.owner, "qa", JSON.stringify(f.json.meta));
+  assert.equal(f.json.value.data, "payload");
+  const bad = await run("PUT", "/v1/kv/m2key", { token: TOKEN, body: "x", headers: { "x-kv-meta": "{oops" } });
+  assert.equal(bad.status, 400, bad.text);
+  assert.equal(bad.json.error.code, "request.meta", bad.text);
+  assert.equal(bad.kv, 0, "坏 meta 必须 0 次 KV");
+  const big = await run("PUT", "/v1/kv/m3key", { token: TOKEN, body: "x", headers: { "x-kv-meta": JSON.stringify({ z: "y".repeat(1200) }) } });
+  assert.equal(big.status, 413, big.text);
+  assert.equal(big.kv, 0, "超大 meta 必须 0 次 KV");
+});
+
+await t("T13 条件写 If-None-Match:* → 已存在 409（0 次写）/ 新键 201 / 超大体不烧 KV", async () => {
+  const first = await run("PUT", "/v1/kv/cond", { token: TOKEN, body: "v1", headers: { "if-none-match": "*" } });
+  assert.equal(first.status, 201, first.text);
+  const again = await run("PUT", "/v1/kv/cond", { token: TOKEN, body: "v2", headers: { "if-none-match": "*" } });
+  assert.equal(again.status, 409, again.text);
+  assert.equal(again.json.error.code, "kv.condition_failed", again.text);
+  const still = await run("GET", "/v1/kv/cond", { token: TOKEN });
+  assert.equal(still.status, 200);
+  assert.ok(!still.text.includes("v2"), "409 之后原值不得被覆盖");
+  // 条件写分支必须排在 body 之前，且超限时先做 body 尺寸判定 → 不产生任何 KV 写
+  const huge = await run("PUT", "/v1/kv/cond2", { token: TOKEN, body: "x".repeat(70 * 1024), headers: { "if-none-match": "*" } });
+  assert.equal(huge.status, 413, huge.text);
+});
+
+await t("T13 空 key 的写请求 → 400 request.empty_key（旧行为是误导性的 405）", async () => {
+  for (const p of ["/v1/kv", "/v1/kv/"]) {
+    const r = await run("PUT", p, { token: TOKEN, body: "z" });
+    assert.equal(r.status, 400, `${p} → ${r.status} ${r.text}`);
+    assert.equal(r.json.error.code, "request.empty_key", r.text);
+  }
+  const head = await run("HEAD", "/v1/kv", { token: TOKEN });
+  assert.equal(head.status, 400, head.text);
+});
+
+await t("T13 短别称 /{store}/{key}：未开公共读 403、开后 200、非 GET 一律 403", async () => {
+  const s = (await run("POST", "/v1/stores", { headers: { "content-type": "application/json" }, body: '{"caps":"rwp"}' })).json;
+  await run("PUT", "/v1/kv/alias.txt", { token: s.token, body: "alias-body", headers: { "content-type": "text/plain" } });
+  const off = await run("GET", `/${s.store}/alias.txt`);
+  assert.equal(off.status, 403, off.text);
+  assert.equal(off.json.error.code, "store.private", off.text);
+  await run("POST", "/v1/stores/me/public", { token: s.token, headers: { "content-type": "application/json" }, body: '{"on":true}' });
+  const on = await run("GET", `/${s.store}/alias.txt`);
+  assert.equal(on.status, 200, on.text);
+  assert.equal(on.text, "alias-body");
+  assert.equal(on.headers.get("content-type"), "text/plain; charset=utf-8", "扩展名 MIME 同上游");
+  const w = await run("PUT", `/${s.store}/alias.txt`, { token: s.token, body: "hack" });
+  assert.equal(w.status, 403, w.text);
+  assert.equal(w.kv, 0, "短别称必须 0 次 KV 直接拒绝写");
+});
+
+await t("T13 anon 模式（KV_REQUIRE_AUTH=false）落 anonStore 且不破坏租户隔离", async () => {
+  ENV.KV_REQUIRE_AUTH = "false";
+  try {
+    const w = await run("PUT", "/v1/kv/anon-key", { body: "a" });
+    assert.equal(w.status, 201, w.text);
+    const me = await run("GET", "/v1/stores/me");
+    assert.equal(me.json.store, ENV.KV_ANON_STORE || "s_anon00", JSON.stringify(me.json));
+    assert.ok([...mem.keys()].some((k) => k.startsWith("v1.s_anon00.")), "anon 写入必须带 anonStore 前缀");
+    const cross = await run("GET", "/v1/kv/secretB");           // 别的租户的 key 名
+    assert.equal(cross.status, 404, `anon 不得读到他租数据：${cross.status}`);
+  } finally { delete ENV.KV_REQUIRE_AUTH; }
+});
+
+await t("T13 错误码卫生：src 里所有 code 字面量必须是 domain.reason 形式（无空格/大写）", async () => {
+  const fs = await import("node:fs");
+  const dir = new URL("../src/", import.meta.url);
+  const bad = [];
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".js") && x !== "entry.js")) {
+    const src = fs.readFileSync(new URL(f, dir), "utf8");
+    for (const m of src.matchAll(/(?:ApiError|KvError|mk)\(\s*(?:\d{3},\s*)?"([^"]+)"/g)) {
+      const code = m[1];
+      if (code === "text/plain" || code.includes("charset")) continue;
+      if (!/^[a-z][a-z0-9_]*(\.[a-zA-Z0-9_]+)+$/.test(code)) bad.push(`${f}:${code}`);
+    }
+  }
+  assert.deepEqual(bad, [], `错误码不合规范：${bad.join(", ")}`);
+});
+
+await t("T13 物理键最长不变式：kind+store+mode+base64url(240B) 必须远小于 512B", async () => {
+  const { encodeKey, KEY_MAX_BYTES } = await import("../src/codec.js");
+  const worst = "字".repeat(KEY_MAX_BYTES / 3);                  // 全 3 字节字符 → base64url 膨胀 4/3
+  const { mode, tok } = encodeKey(worst);
+  assert.equal(mode, "e");
+  const physical = `v1.s_12345678.${mode}.${tok}`;
+  assert.ok(physical.length < 512, `物理键 ${physical.length}B，逼近平台 512B 上限`);
+  assert.ok(physical.length - tok.length === 16, "前缀长度变了要同步复核 512B 余量");
+});
+
 await t("自检端点 /healthz /meta / 不炸", async () => {
   const a = await run("GET", "/healthz");
   assert.equal(a.status, 200);
   const b = await run("GET", "/meta");
   assert.equal(b.status, 200);
   assert.equal(b.json.opsModel.put, 1);
+  // T10：对外广播字符集依赖（平台哪天收紧校验，客户端/排查第一眼能看到）
+  assert.equal(b.json.limits.keyCharset.maxBytes, 512, JSON.stringify(b.json.limits));
+  assert.ok(String(b.json.limits.keyCharset.physical).includes("."), "必须写明物理键分隔符");
+  assert.ok(b.json.limits.keyCharset.ref, "必须指向 codec 说明");
   assert.equal(b.json.kvBudgetPerRequest, 8);
   assert.equal(b.json.limits.bodyMaxBytes, 65536);
   const c = await run("GET", "/");

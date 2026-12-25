@@ -9,17 +9,18 @@
  * list 用「单文档索引 + 内存合并惰性写回」补齐平台缺失的枚举能力。
  */
 import { K, decodeKey, encodeKey, etagOf, physKey, utf8 } from "./codec.js";
+import { DEFAULT_KV_BUDGET } from "./config.js";
 import { mimeOf } from "./mime.js";
 
-// 免费版单次调用 KV ≤10 次；留 1–2 次给索引写回等收尾，超出即早退（不是限流，是预算边界）
-const KV_BUDGET = 4; // 可被函数变量 KV_BUDGET 覆盖（官方两处口径：KV≤10 / 子请求≤4）
+// ★ T8：预算只有一个真源 config.DEFAULT_KV_BUDGET —— 下面的 makeKv 默认值只是兜底，
+//   运行时由 index.js 传 cfg.kvBudget（已按平台 ≤10 次 clamp）
 
 export class KvError extends Error {
   constructor(code, message, status = 502) { super(message); this.code = code; this.status = status; }
 }
 
 /** 每请求一个句柄，带调用计数 */
-export function makeKv(namespace, budget = KV_BUDGET) {
+export function makeKv(namespace, budget = DEFAULT_KV_BUDGET) {
   const kv = new EdgeKV({ namespace });
   const st = { ops: 0, budget };
   const run = async (kind, fn) => {

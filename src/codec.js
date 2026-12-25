@@ -1,13 +1,19 @@
 /**
  * codec.js — 物理 key 编址 + 摘要 / base64 工具（对齐阿里云 ESA EdgeKV 的 key 约束）
  *
- * 关键事实：ESA EdgeKV 的 key 只允许字母、数字、`-`、`_`，长度 ≤512 字节；
- * 上游 AwesomeKV 直接 `put(request.url)` 在 ESA 上必然失败（含 `:` `/` `?` 中文）。
+ * ★ 字符集口径（T10 复核结论，别再自相矛盾）：
+ *   官方两处说法不一致 —— 《边缘存储入门》限制条件写"只允许字母、数字、- 和 _"；
+ *   OpenAPI PutKv 写"不能包含空格、/"。本实现的物理键用 `.` 作分隔符（形如 v1.s_xxxx.k.hello），
+ *   **已在生产 namespace 上稳定读写** → 说明运行时实际放行 `.`，属于文档偏保守。
+ *   因此这里刻意**不做**分隔符迁移：`_` 会与 base64url 的 `_` 撞车（见 encodeKey 的 e 通道），
+ *   改一次等于把所有存量键换址 + 双写迁数据，风险远大于收益。
+ *   要防的是"平台某天收紧校验" —— 所以下面三条守住边界：
+ *     1) SAFE_RE 只放行 [A-Za-z0-9_-] 的用户 key 走直存通道（`k`）；
+ *     2) 其余一律 base64url（`e`），保证物理键里除分隔符外不出现任何标点；
+ *     3) 长度硬校验：物理键 >512B 直接抛错，不把平台错误码 leaking 给用户；
+ *        并在 /meta 里广播 keyCharset 依赖 + 回归断言 PHYSICAL_CHARSET 遍历 namespace 全部键。
  *
- * 策略（T1）：双通道，避免无谓的编码膨胀，方便在控制台 / OpenAPI ListKvs 里肉眼排障
- *   - key 本身已是安全字符集 → 直存，物理段标记 `.k.`
- *   - 否则 UTF-8 → base64url，物理段标记 `.e.`
- *   两者不可能互相冒充（字符集不同 + 段标记不同），因此无需可逆替换技巧。
+ * 上游 AwesomeKV 直接 `put(request.url)` 在 ESA 必然失败（含 `:` `/` `?` 中文）→ 双通道编址。
  */
 
 const B64A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
