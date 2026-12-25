@@ -89,7 +89,7 @@
 | T10 | P1 | 原生 TTL 探测 + 降级 | 首次调用 `put(probe, "", {expiration_ttl: 60})`，把结果记进 `probe.cacheKey` 内存标志；支持 → 用原生；不支持 → 写 `x1.*` 轻量过期键（+1 写）并在 GET 判定 | 单测：桩模拟不支持时走降级路径 |
 | T11 | P1 | batch 端点收敛 | `:batchPut`(≤5) `:batchGet`(≤5) `:batchDelete`(≤8)，共用一次索引写回；预算超限早退并回报已处理项 | 单测：batchPut 5 条 → ops=6 |
 | T12 | P1 | 平台错误码透传 | 识别 `TooQuickRequests`/`TooManyRequests` → 503/429 + `Retry-After` 头（纯透传，不自行计数）；`InvalidKey.*`/`InvalidValue.*` → 413/400 | 单测：桩抛平台错误码 → 映射正确 |
-| T13 | P1 | 免费版部署契约 | `esa.jsonc`（entry/assets 最小）；README 写清：先用 OpenAPI/控制台建 namespace、路由 5 条额度分配、预览域名 `*.debug.er.aliyun-esa.net` 不可当 API base、不含中国内地无需 ICP | `npx esa-cli dev` 可起；README 自检清单 |
+| T13 | P1 | 免费版部署契约 | `esa.jsonc`（entry/assets 最小）；openapi.yaml + PLAN 写清：先用 OpenAPI/控制台建 namespace、路由 5 条额度分配、预览域名 `*.debug.er.aliyun-esa.net` 不可当 API base、不含中国内地无需 ICP | `npx esa-cli dev` 可起；`node test/remote.mjs` 自检清单 |
 | T14 | P1 | 回归测试与兼容层 | `test/smoke.mjs`（EdgeKV 桩 + 真实 Response/Request/WebCrypto）；`/{store}/{key}` 作为 `/v1/kv/{key}` 的上游兼容别名（沿用 AwesomeKV 直觉） | `node test/smoke.mjs` 全绿 |
 
 ## 五、明确不做（避免过度设计）
@@ -125,7 +125,7 @@
 | T1-9 | env 位置兼容 | `index.pickEnv` | 测试用 `fetch(request, {}, ENV)` 直接命中第 3 参 | — |
 | T1-10 | 回归测试与零依赖 CLI | `test/smoke.mjs`、`tools/kvcli.mjs` | 24 条断言 | — |
 
-额外产出（不在原表内，按计划补上）：`tools/janitor.mjs`（控制面：`ListKvs` 审计 / 索引重建 / 孤儿 GC / 写 `cfg.global`，附 RAM 最小权限）、`esa.jsonc`、`kv.json`（`esa-cli dev` 本地 mock）、`README.md`（部署 + 验收 + 语义限制）。
+额外产出（不在原表内，按计划补上）：`tools/janitor.mjs`（控制面：`ListKvs` 审计 / 索引重建 / 孤儿 GC / 写 `cfg.global`，附 RAM 最小权限）、`esa.jsonc`、`kv.json`（`esa-cli dev` 本地 mock）、`openapi.yaml`（接口契约的唯一来源；README 已缩为一行指针）。
 
 ## 七、真机待验证（沙箱里测不了，部署当天按顺序做）
 

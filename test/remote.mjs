@@ -152,7 +152,7 @@ while (waited < 130) {
 }
 ok("清空同时关掉公共读（≤130s 收敛，实际是最终一致而非瞬时）", pubAfter?.s === 403,
    `${pubAfter?.s} 等待 ${waited}s；注意线上响应头含 ${J({ cc: pubAfter?.h.get("cache-control") })}`);
-if (waited > 0) console.log(`  note 下线传播耗时 ${waited}s（README 写的是最长 300s，公共读的 s-maxage 会更久）`);
+if (waited > 0) console.log(`  note 下线传播耗时 ${waited}s（openapi.yaml 写的是最长 300s，公共读的 s-maxage 会更久）`);
 
 console.log(`\n${pass} passed, ${fail} failed   （新建并清理掉的 store: ${created.length} 个）`);
 process.exit(fail ? 1 : 0);
