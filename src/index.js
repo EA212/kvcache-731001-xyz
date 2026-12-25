@@ -524,9 +524,11 @@ async function meta(cfg, kv) {
   let g = null;
   try { g = JSON.parse((await kv.get("cfg.global", "text")) || "null"); } catch {}
   return json({
-    service: "kvcache-esa", spec: "2026-12-25", namespace: cfg.namespace,
+    service: "kvcache-esa", spec: "2026-12-26", namespace: cfg.namespace,
     consistency: "eventual", propagationSecondsMax: 300,
     kvBudgetPerRequest: kvBudgetOf(kv), nativeTtl: cfg.nativeTtl,
+    // 版本指纹：用于确认线上跑的是哪一版（发布后先轮询这个字段，再跑 TTL 复测，避免假阴性）
+    ttlProbeOptions: ["expiration_ttl", "expirationTtl", "expiration"],
     edgeCache: { available: edgeAvailable(), enabled: cfg.pubCache, ttlSeconds: cfg.pubCacheTtl, appliesTo: "/v1/pub/* only" },
     limits: {
       bodyMaxBytes: cfg.bodyMax, keyMaxBytes: 240, listPageMax: 200,

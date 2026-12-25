@@ -41,7 +41,19 @@ export function makeKv(namespace, budget = DEFAULT_KV_BUDGET) {
     st,
     async get(key, type = "text") { return run("get", () => kv.get(key, { type })); },
     async getBuf(key) { return run("get", () => kv.get(key, { type: "arrayBuffer" })); },
-    async put(key, value, opts = {}) { return run("put", () => (opts.ttl ? kv.put(key, value, { expiration_ttl: opts.ttl }) : kv.put(key, value))); },
+    // T7 真机实测（2026-12-25，s_LbCDUorB / ttl=8s）：只传 snake_case 的 expiration_ttl 被**静默忽略**
+    // —— 14s 后 GET 仍 200、x-kv-ops 显示函数确实跑了（不是边缘缓存的假象）。
+    // 官方《KV 存储》API 页只写 put(key, value)，TTL 仅 OpenAPI PutKv 的 ExpirationTtl 有背书。
+    // 因此这里同时传三种拼法（运行时不认识的键会被忽略，代价为 0）：
+    //   expiration_ttl （社区 ER 代码常用）、expirationTtl （对齐 OpenAPI 驼峰）、expiration （绝对到期时间戳）
+    async put(key, value, opts = {}) {
+      return run("put", () => {
+        if (!opts.ttl) return kv.put(key, value);
+        const now = Math.floor(Date.now() / 1000);
+        return kv.put(key, value, { expiration_ttl: opts.ttl, expirationTtl: opts.ttl, expiration: now + opts.ttl });
+      });
+    },
+
     async del(key) { return run("delete", () => kv.delete(key)); },
   };
 }

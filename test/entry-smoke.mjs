@@ -10,6 +10,7 @@ const mem = new Map();
 let calls = 0;
 let failNext = null;
 let delFault = null;   // T6 用：删除动作的故障注入
+let lastPutOpts = null; // T7 用：捕获真正传给运行时 edgeKv.put 的第三个参数
 
 globalThis.EdgeKV = class {
   constructor({ namespace }) { this.ns = namespace; }
@@ -26,8 +27,9 @@ globalThis.EdgeKV = class {
       default: return new ReadableStream({ start(c) { c.enqueue(bytes); c.close(); } });
     }
   }
-  async put(key, value) {
+  async put(key, value, opts) {
     calls++;
+    lastPutOpts = opts;   // T7：断言真的把 TTL 传给了运行时（两参调用时为 undefined）
     if (failNext && failNext.op === "put") { const e = failNext.err; failNext = null; throw e; }
     if (typeof value === "string") mem.set(key, { value, kind: "text" });
     else if (value instanceof ArrayBuffer) mem.set(key, { value, kind: "buf" });
@@ -191,6 +193,21 @@ await t("U2 修复：query 参数不再污染 key", async () => {
   const g = await run("GET", "/v1/kv/q", { token: TOKEN });
   assert.equal(g.status, 200, g.text);
   assert.equal(g.text, "same");
+});
+
+/**
+ * T7：真机实测 expiration_ttl（snake_case）被运行时**静默忽略** → 写侧必须把三种拼法都递上去，
+ * 让"平台认哪种"这件事由运行时决定，而不是我们猜；同时守住"无 TTL 的写绝不携带任何过期参数"。
+ */
+await t("T7 TTL 参数必须三种拼法一起传给运行时（实测 snake_case 不生效）", async () => {
+  const t0 = Math.floor(Date.now() / 1000);
+  const w = await run("PUT", "/v1/kv/ttl-opt-probe?ttl=600", { token: TOKEN, body: "x" });
+  assert.equal(w.status, 201, w.text);
+  assert.equal(lastPutOpts && lastPutOpts.expiration_ttl, 600, `snake_case 缺失：${JSON.stringify(lastPutOpts)}`);
+  assert.equal(lastPutOpts.expirationTtl, 600, `camelCase 缺失：${JSON.stringify(lastPutOpts)}`);
+  assert.ok(lastPutOpts.expiration >= t0 + 599 && lastPutOpts.expiration <= t0 + 601, `expiration 绝对时间戳异常：${lastPutOpts.expiration}`);
+  await run("PUT", "/v1/kv/ttl-opt-none", { token: TOKEN, body: "x" });
+  assert.equal(lastPutOpts, undefined, `无 ttl 的写必须用 put(key,value) 两参形式，实际 ${JSON.stringify(lastPutOpts)}`);
 });
 
 await t("T0-4 索引惰性：连续写不产生索引 KV 调用，list 仍 1 次", async () => {
