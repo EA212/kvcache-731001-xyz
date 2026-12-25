@@ -59,6 +59,7 @@ export default {
       const api = e instanceof ApiError || e instanceof KvError
         ? e
         : new ApiError(502, "platform.kv_error", String((e && e.message) || e));
+      if (api.ops == null && kv) api.ops = kv.st.ops;        // T5：5xx 也要能回答"这次烧了几次 KV"
       return errorResponse(api, reqId);
     }
   },
@@ -152,10 +153,22 @@ async function stores(request, url, kv, cfg) {
 
   if (p === "/v1/stores/me") {
     if (request.method === "DELETE") {
+      // T2：清空是破坏性动作 —— 只读令牌（caps=r）绝不能删库。anon 模式 caps 含 w，不受影响。
+      if (!can(claims.caps, "w") && !can(claims.caps, "a")) {
+        throw new ApiError(403, "auth.scope_denied", `token caps "${claims.caps}" cannot purge (needs "w" or "a")`);
+      }
       if (url.searchParams.get("confirm") !== "yes") throw new ApiError(400, "request.invalid", "add ?confirm=yes");
       if (request.headers.get("x-kv-i-really-mean-it") !== "yes") throw new ApiError(400, "request.invalid", "add header x-kv-i-really-mean-it: yes");
       const r = await purgeStore(kv, claims.store, { withMeta: url.searchParams.get("full") === "1" });
-      return json({ ...r, store: claims.store, hint: r.remaining ? "重复调用直到 remaining=0（免费套餐没有 cron；孤儿 key 由控制面 ListKvs 兜底清理）" : "cleared" }, 200);
+      const stuck = (r.failed || []).length;
+      return json({
+        ...r,
+        store: claims.store,
+        hint: r.remaining
+          ? `再调 ${Math.ceil(r.remaining / Math.max(1, r.attempted))} 轮可清完（本轮 removed=${r.removed}/${r.total}，预算 ${kv.st.budget} 每轮只够 ${r.attempted} 条；退避重试 ${r.retrying ? r.retrying.length : 0} 条）`
+          : stuck ? "索引已清空，但个别键值删除失败（见 failed[]，用 tools/janitor.mjs 的 ListKvs 兜底）" : "cleared",
+        ...(url.searchParams.get("full") !== "1" && r.remaining === 0 ? { notice: "未带 ?full=1 → 元信息键 m1.* 可能残留，可再调一次 ?full=1" } : {}),
+      }, 200);
     }
     if (request.method === "GET" || request.method === "HEAD") {
       return json({ store: claims.store, caps: claims.caps, expires: claims.exp || null, anon: !!claims.anon, namespace: cfg.namespace });
@@ -186,6 +199,9 @@ async function data(request, url, kv, cfg) {
   // 集合类：list / 批处理
   if (url.pathname === "/v1/kv" || url.pathname === "/v1/kv/") {
     if (request.method !== "GET") throw new ApiError(405, "request.method", "GET to list");
+    // T3：列表 = 读（key 名本身就是数据），缺 r 一律拒绝；否则只写令牌可先枚举再走 :batchGet 拖库
+    if (!can(claims.caps, "r") && !claims.anon) throw new ApiError(403, "auth.scope_denied", 'token lacks cap "r"');
+
     if (sync) { try { await listKeys(kv, store, { prefix: "__noop__" }); } catch {} await flushIndex(kv, store); }
     const r = await listKeys(kv, store, {
       prefix: url.searchParams.get("prefix") || "",
@@ -268,46 +284,125 @@ async function data(request, url, kv, cfg) {
   throw new ApiError(405, "request.method", m);
 }
 
+/* ---------------------------------------------------------------- 批量 */
+
+/**
+ * T4：批量条数必须由「本请求剩余 KV 预算」推导，不能写死常数。
+ * ★ 反例（线上产物 cacbb21 实测）：默认 budget=4 时 batchPut(5) 会先写进 4 条再抛 503，
+ *   响应里既没有 items 也不知道哪几条已落库 —— 非原子 + 静默半写。
+ * 策略：**进循环前先算账**，装不下就 400（0 次 KV 调用、0 条写入）；
+ *      循环中途失败（平台频控等）才返回 207，并逐条给出 ok/code。
+ * 写路径每次 flushIndex = 1 读 + 1 写 = 2 次，必须预留（sync=1 无条件落盘，非 sync 也可能达到阈值）。
+ */
+const FLUSH_COST = 2;
+
+/** 单条 PUT 的真实开销：值 1 次；带 meta，或平台不支持原生 TTL 而需软过期信封 m1，再多 1 次 */
+function putCost(it, nativeTtl) {
+  return 1 + (it.meta || (!nativeTtl && clampTtl(it.ttl) > 0) ? 1 : 0);
+}
+
+function preflight(kv, need, kind, n) {
+  const left = kv.st.budget - kv.st.ops;
+  if (n * need + FLUSH_COST > left) {
+    throw new ApiError(
+      400, "request.batch_over_budget",
+      `${kind} 本请求最多 ${Math.max(0, Math.floor((left - FLUSH_COST) / need))} 条（每条 ${need} 次 KV + 索引 ${FLUSH_COST} 次，剩余预算 ${left}）；请拆批或提高 KV_BUDGET`,
+    );
+  }
+}
+
 async function batch(request, url, kv, cfg, store, claims, kind, sync) {
   if (request.method !== "POST") throw new ApiError(405, "request.method", "POST");
   const body = await request.json().catch(() => ({}));
 
   if (kind === ":batchGet") {
-    const keys = asArray(body.keys, 6);
-    const items = [];
-    for (const k of keys) {
-      const r = await readValue(kv, store, k, { full: false });
-      items.push(r.found
-        ? { key: k, status: 200, size: r.size, etag: r.etag, contentType: r.contentType, value: textOrB64(r.bytes) }
-        : { key: k, status: r.expired ? 410 : 404 });
+    // T3：批量读与单键读同权（上游 U-类缺陷：POST 形态一度被当写接口，只判了 w）
+    if (!can(claims.caps, "r") && !claims.anon) throw new ApiError(403, "auth.scope_denied", 'token lacks cap "r"');
+    const wanted = asArray(body.keys, 6);
+    const keys = wanted.slice(0, Math.max(1, kv.st.budget - kv.st.ops));   // 读无索引开销，预算即上限
+    if (keys.length < wanted.length) {
+      return json({
+        items: await batchRead(kv, store, keys),
+        kvOps: kv.st.ops, truncated: wanted.length - keys.length,
+        hint: `预算 ${kv.st.budget} 只够 ${keys.length} 条，剩余 ${wanted.length - keys.length} 条未读，请再来一次`,
+      }, 206);
     }
-    return json({ items, kvOps: kv.st.ops });
+    return json({ items: await batchRead(kv, store, keys), kvOps: kv.st.ops });
   }
 
   if (!can(claims.caps, "w")) throw new ApiError(403, "auth.scope_denied", 'batch write needs cap "w"');
 
   if (kind === ":batchPut") {
     const items = Array.isArray(body.items) ? body.items.slice(0, 5) : [];
-    if (!items.length) throw new ApiError(400, "request.invalid", "items[] required (≤5)");
+    if (!items.length) throw new ApiError(400, "request.invalid", "items[] required");
+    const costs = items.map((it) => putCost(it, cfg.nativeTtl));
+    const worst = Math.max(...costs);
+    preflight(kv, worst, ":batchPut", items.length);           // ← 0 次 KV 之前判定，绝不半写
     const out = [];
+    let failed = null;
     for (const it of items) {
-      const b = packValue(it);
-      await writeValue(kv, store, String(it.key), b, { ttl: clampTtl(it.ttl), meta: it.meta || null, nativeTtl: cfg.nativeTtl });
-      trackWrite(store, String(it.key), { size: b.len, ct: b.contentType || guessCt(String(it.key), b), e: it.ttl ? Date.now() + clampTtl(it.ttl) * 1000 : 0 });
-      out.push({ key: String(it.key), size: b.len, ok: true });
+      const key = String(it.key);
+      try {
+        const b = packValue(it);
+        await writeValue(kv, store, key, b, { ttl: clampTtl(it.ttl), meta: it.meta || null, nativeTtl: cfg.nativeTtl });
+        trackWrite(store, key, { size: b.len, ct: b.contentType || guessCt(key, b), e: it.ttl ? Date.now() + clampTtl(it.ttl) * 1000 : 0 });
+        out.push({ key, size: b.len, ok: true });
+      } catch (e) {
+        failed = e;
+        out.push({ key, ok: false, code: e.code || "internal.error", message: String(e.message || "").slice(0, 160) });
+        if (e.code === "platform.kv_budget") break;            // 预算见底，再试也只是空烧计数
+      }
     }
-    if (sync) await flushIndex(kv, store); else await maybeFlushIndex(kv, store);
-    return json({ items: out, kvOps: kv.st.ops });
+    const flushed = await safeFlushIndex(kv, store, sync);
+    const partial = out.some((x) => !x.ok);
+    return json({
+      items: out, written: out.filter((x) => x.ok).length, kvOps: kv.st.ops,
+      ...(!partial && flushed !== null ? { indexFlushed: flushed } : {}),
+      ...(partial ? { partial: true, stopped: out.length < items.length, error: { code: failed?.code, message: String(failed?.message || "").slice(0, 160) } } : {}),
+      ...(flushed === "skipped" ? { indexFlushed: "skipped(budget)" } : {}),
+    }, partial ? 207 : 200);
   }
 
   if (kind === ":batchDelete") {
-    const keys = asArray(body.keys, 7);
-    let n = 0;
-    for (const k of keys) { if (await deleteValue(kv, store, k, { full: false })) n++; trackWrite(store, k, {}, "del"); }
-    if (sync) await flushIndex(kv, store); else await maybeFlushIndex(kv, store);
-    return json({ deleted: n, notFound: keys.length - n, kvOps: kv.st.ops });
+    const wanted = asArray(body.keys, 7);
+    const keys = wanted.slice(0, Math.max(0, Math.floor((kv.st.budget - kv.st.ops - FLUSH_COST) / 1)));
+    if (!keys.length) throw new ApiError(400, "request.batch_over_budget", `:batchDelete 剩余预算 ${kv.st.budget - kv.st.ops} 不够（需 1/条 + 索引 ${FLUSH_COST}）`);
+    let n = 0, nf = 0;
+    const out = [];
+    for (const k of keys) {
+      try { if (await deleteValue(kv, store, k, { full: false })) n++; else nf++; trackWrite(store, k, {}, "del"); out.push({ key: k, ok: true }); }
+      catch (e) { out.push({ key: k, ok: false, code: e.code || "internal.error" }); if (e.code === "platform.kv_budget") break; }
+    }
+    const flushed = await safeFlushIndex(kv, store, sync);
+    const partial = out.length < wanted.length || out.some((x) => !x.ok);
+    return json({
+      deleted: n, notFound: nf, kvOps: kv.st.ops,
+      ...(partial ? { partial: true, requested: wanted.length, attempted: keys.length, truncated: wanted.length - keys.length, items: out } : {}),
+      ...(flushed === "skipped" ? { indexFlushed: "skipped(budget)" } : {}),
+    }, partial ? 207 : 200);
   }
   throw new ApiError(404, "route.not_found", kind);
+}
+
+/** batchGet 的逐条读（拆出来让 206 截断分支复用） */
+async function batchRead(kv, store, keys) {
+  const items = [];
+  for (const k of keys) {
+    const r = await readValue(kv, store, k, { full: false });
+    items.push(r.found
+      ? { key: k, status: 200, size: r.size, etag: r.etag, contentType: r.contentType, value: textOrB64(r.bytes) }
+      : { key: k, status: r.expired ? 410 : 404 });
+  }
+  return items;
+}
+
+/**
+ * 索引落盘失败/装不下不该让整批写回 5xx（值已经在 KV 里了，索引是尽力而为）
+ * 返回 true/false = 是否落盘，"skipped" = 预算不够主动跳过
+ */
+async function safeFlushIndex(kv, store, sync) {
+  if (kv.st.budget - kv.st.ops < FLUSH_COST) return "skipped";
+  try { return sync ? await flushIndex(kv, store) : await maybeFlushIndex(kv, store); } catch { return "skipped"; }
 }
 
 /* ---------------------------------------------------------------- 公共只读 */
@@ -417,7 +512,14 @@ async function meta(cfg, kv) {
     consistency: "eventual", propagationSecondsMax: 300,
     kvBudgetPerRequest: kvBudgetOf(kv), nativeTtl: cfg.nativeTtl,
     edgeCache: { available: edgeAvailable(), enabled: cfg.pubCache, ttlSeconds: cfg.pubCacheTtl, appliesTo: "/v1/pub/* only" },
-    limits: { bodyMaxBytes: cfg.bodyMax, keyMaxBytes: 240, listPageMax: 200, batchPut: 5, batchGet: 6, batchDelete: 7 },
+    limits: {
+      bodyMaxBytes: cfg.bodyMax, keyMaxBytes: 240, listPageMax: 200,
+      // ★ 随 KV_BUDGET 推导，不再写死 —— 免得"文档说 5 条、实际预算只够 2 条"
+      batchPut: Math.min(5, Math.max(0, Math.floor((cfg.kvBudget - FLUSH_COST) / 1))),
+      batchGet: Math.max(0, cfg.kvBudget),
+      batchDelete: Math.min(7, Math.max(0, Math.floor((cfg.kvBudget - FLUSH_COST) / 1))),
+      batchCostModel: { flushIndex: FLUSH_COST, perPut: "1（带 meta 或非原生 TTL 时 2）", perGet: 1, perDelete: 1 },
+    },
     opsModel: { create: 0, put: 1, get: 1, delete: 1, list: 1, pubRead: "0-1 (CDN cache)" },
     plan: g?.plan || "free (site plan, overseas only)",
     notice: g?.notice || "免费套餐：无 SLA、平台侧频控自动生效、不要当数据库用",

@@ -23,12 +23,17 @@ export function makeKv(namespace, budget = KV_BUDGET) {
   const kv = new EdgeKV({ namespace });
   const st = { ops: 0, budget };
   const run = async (kind, fn) => {
-    if (st.ops >= st.budget) throw new KvError("platform.kv_budget", `KV operation budget (${st.budget}) exceeded`, 503);
+    if (st.ops >= st.budget) {
+      // T5：带上现场（budget/ops）—— 上层据此返回 429 + x-kv-ops，而不是含糊的 503
+      const e = new KvError("platform.kv_budget", `KV operation budget (${st.budget}) exceeded after ${st.ops} ops`, 429);
+      e.budget = st.budget; e.ops = st.ops;
+      throw e;
+    }
     st.ops++;
     try {
       return await fn();
     } catch (e) {
-      throw mapPlatformError(e, kind);
+      throw mapPlatformError(e, kind, st);
     }
   };
   return {
@@ -41,15 +46,16 @@ export function makeKv(namespace, budget = KV_BUDGET) {
 }
 
 /** 把 OpenAPI/运行时错误翻译成我们的错误码（T12，纯透传，不自建频控状态） */
-export function mapPlatformError(e, kind) {
+export function mapPlatformError(e, kind, st) {
   const msg = String((e && (e.message || e.code)) || e || "kv error");
   const code = String((e && e.code) || "");
-  if (/TooManyRequests/i.test(code) || /TooManyRequests/i.test(msg)) return new KvError("rate.platform_too_many_requests", "platform throttled this request", 429);
-  if (/TooQuickRequests/i.test(code) || /TooQuickRequests/i.test(msg)) return new KvError("rate.platform_write_too_frequent", "write/delete too frequent on this key", 429);
-  if (/ExceedsCapacity|QuotaFull/i.test(code + msg)) return new KvError("store.namespace_full", "namespace capacity exhausted", 507);
-  if (/ExceedsMaximum/i.test(code + msg)) return new KvError("kv.value_too_large", "value exceeds platform limit (1.8MB via function API)", 413);
-  if (/NotFound/i.test(code) && /namespace/i.test(msg)) return new KvError("store.namespace_missing", "KV namespace not created", 500);
-  return new KvError("platform.kv_error", `${kind} failed: ${msg}`, 502);
+  const mark = (err) => { if (st && st.ops != null) err.ops = st.ops; return err; };
+  if (/TooManyRequests/i.test(code) || /TooManyRequests/i.test(msg)) return mark(new KvError("rate.platform_too_many_requests", "platform throttled this request", 429));
+  if (/TooQuickRequests/i.test(code) || /TooQuickRequests/i.test(msg)) return mark(new KvError("rate.platform_write_too_frequent", "write/delete too frequent on this key", 429));
+  if (/ExceedsCapacity|QuotaFull/i.test(code + msg)) return mark(new KvError("store.namespace_full", "namespace capacity exhausted", 507));
+  if (/ExceedsMaximum/i.test(code + msg)) return mark(new KvError("kv.value_too_large", "value exceeds platform limit (1.8MB via function API)", 413));
+  if (/NotFound/i.test(code) && /namespace/i.test(msg)) return mark(new KvError("store.namespace_missing", "KV namespace not created", 500));
+  return mark(new KvError("platform.kv_error", `${kind} failed: ${msg}`, 502));
 }
 
 /* ------------------------------------------------------------------ 索引（T4） */
@@ -191,7 +197,15 @@ export async function deleteValue(kv, store, key, { full = false } = {}) {
 
 /**
  * 分页清空（免费套餐没有 cron，删除必须可重入）
- * 预算：1 次索引读 + batchSize 次删 + 1 次索引写 ≤ 8
+ * 预算：1 次索引读 + n*per 次删 + 收尾 1（写回）或 2（删 ix+pb） ≤ budget
+ *
+ * T6 修正（复核结论）：
+ *   · 上一轮报告说"del 返回 false 不记账 → 永远清不掉"，**实测不成立**：这里从不读 del 的返回值，
+ *     resolve false 与 resolve true 一样计入 removed（官方语义：删不存在的键也 resolve false）。
+ *   · **真正会造成"remaining 永不动"的是 del 抛异常被空 catch 吞掉**（预算见底 / 平台 429 / 键非法），
+ *     表现正好是线上观察到的 removed:0 / remaining:6 / inIndex:0 卡死形态。
+ *   · 所以这里改为：失败键**出账但不谎报**——记进 failed 并回传 code，索引照常收缩，
+ *     由调用方决定重试还是交给 janitor（ListKvs 兜底），避免"看似还有 6 条、实则永远删不掉"。
  */
 export async function purgeStore(kv, store, { withMeta = false } = {}) {
   const doc = (await readIndexRaw(kv, store)) || { keys: {} };
@@ -205,23 +219,43 @@ export async function purgeStore(kv, store, { withMeta = false } = {}) {
   const room = Math.max(1, Math.floor((kv.st.budget - 3) / per));
   const batch = [...names].slice(0, room);
   const removed = [];
+  const failed = [];
+  const retrying = [];
   for (const k of batch) {
-    try { await kv.del(physKey(store, "v1", k)); if (withMeta) { try { await kv.del(physKey(store, "m1", k)); } catch {} } removed.push(k); } catch {}
+    let valueErr = null;
+    try { await kv.del(physKey(store, "v1", k)); } catch (e) { valueErr = e; }
+    if (valueErr) {
+      const transient = valueErr.code === "platform.kv_budget" || String(valueErr.code).startsWith("rate.platform");
+      if (transient) { retrying.push({ key: k, code: valueErr.code }); continue; }   // 保留记账，下轮再删
+      // 永久性失败（键非法等）：再重试也不会有进展 → 从索引摘账并如实上报，由 janitor 用 ListKvs 兜底清孤儿值
+      removed.push(k);
+      failed.push({ key: k, part: "value", code: valueErr.code || "platform.kv_error", orphan: true });
+    } else {
+      removed.push(k);   // 官方语义：键本来不存在也 resolve false —— 同样算清完
+      if (withMeta) { try { await kv.del(physKey(store, "m1", k)); } catch (e) { failed.push({ key: k, part: "meta", code: e.code || "platform.kv_error" }); } }
+    }
   }
   for (const k of removed) { delete doc.keys[k]; if (m) m.delete(k); }
-  const leftIdx = Object.keys(doc.keys).filter((k) => !removed.includes(k)).length;
+  const leftIdx = Object.keys(doc.keys).length;
   const leftPend = m ? [...m.keys()].filter((x) => x !== "__first__").length : 0;
   const remaining = leftIdx + leftPend;
+  const teardown = { index: null, public: null };
   if (remaining === 0) {
-    try { await kv.del(K.index(store)); } catch {}
-    try { await kv.del(K.public(store)); } catch {}   // 收尾同时关掉公共读
+    try { await kv.del(K.index(store)); teardown.index = true; } catch { teardown.index = false; }
+    try { await kv.del(K.public(store)); teardown.public = true; } catch { teardown.public = false; }   // 收尾同时关掉公共读
     pending.delete(store);
     invalidatePublic(store);
   } else {
     doc.u = Date.now();
     await kv.put(K.index(store), JSON.stringify(doc));
   }
-  return { removed: removed.length, remaining, inIndex: leftIdx, inPending: leftPend };
+  return {
+    removed: removed.length, remaining, inIndex: leftIdx, inPending: leftPend,
+    attempted: batch.length, total: names.size,
+    ...(failed.length ? { failed } : {}),
+    ...(retrying.length ? { retrying } : {}),
+    ...(remaining === 0 ? { teardown } : {}),
+  };
 }
 
 /* ------------------------------------------------ 边缘缓存（官方内置 Cache API，不占站点「缓存规则」额度）

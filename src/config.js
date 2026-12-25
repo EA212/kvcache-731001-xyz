@@ -83,17 +83,24 @@ export function errorResponse(e, requestId) {
   const raw = String(e?.message || "internal error");
   // 平台侧频控（TooManyRequests / TooQuickRequests）已在 store.mapPlatformError 归一，这里只透传
   const platform = code.startsWith("rate.platform");
-  const outStatus = platform ? 429 : status;
+  // ★ T5：预算类错误（platform.kv_budget）是**我们自己判定**的，不是上游异常 → 保留原文 + 429/Retry-After，
+  //   绝不能压成 503 "upstream storage error"：客户端会误以为云存储挂了而无限重试。
+  const budget = code === "platform.kv_budget";
+  const outStatus = platform || budget ? 429 : status;
+  const keepMessage = platform || budget;
   const body = {
     error: {
       code,
-      message: (outStatus < 500 && SAFE_MESSAGE.test(raw) ? raw : "upstream storage error").slice(0, 240),
-      retryable: platform || outStatus === 503 || outStatus >= 500,
+      message: ((outStatus < 500 || keepMessage) && SAFE_MESSAGE.test(raw) ? raw : "upstream storage error").slice(0, 240),
+      retryable: platform || budget || outStatus === 503 || outStatus >= 500,
       requestId,
+      ...(budget ? { budget: e.budget, ops: e.ops } : {}),
     },
   };
   const headers = { "x-request-id": requestId };
-  if (platform) headers["retry-after"] = code.endsWith("too_frequent") ? "5" : "1";
+  if (budget) headers["retry-after"] = "2";
+  else if (platform) headers["retry-after"] = code.endsWith("too_frequent") ? "5" : "1";
   else if (outStatus === 503) headers["retry-after"] = "2";
+  if (e?.ops != null) headers["x-kv-ops"] = String(e.ops);
   return json(body, outStatus, headers);
 }

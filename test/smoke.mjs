@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 const mem = new Map();
 let calls = 0;
 let failNext = null;
+let delFault = null;   // T6 用：删除动作的故障注入
 
 globalThis.EdgeKV = class {
   constructor({ namespace }) { this.ns = namespace; }
@@ -34,7 +35,16 @@ globalThis.EdgeKV = class {
     else mem.set(key, { value: String(value), kind: "text" });
     return undefined;                      // ESA: put 成功 resolve undefined
   }
-  async delete(key) { calls++; return mem.delete(key); }
+  async delete(key) {
+    calls++;
+    // T6 故障注入：delFault = { match:"px", mode:"throw"|"false", times:N, err }
+    if (delFault && delFault.remaining > 0 && String(key).includes(delFault.match)) {
+      delFault.remaining--;
+      if (delFault.mode === "throw") throw delFault.err;
+      return false;                       // 官方语义：删除失败/键不存在 → resolve false
+    }
+    return mem.delete(key);
+  }
 };
 
 const { default: handler } = await import("../src/index.js");
@@ -68,6 +78,14 @@ async function run(method, path, opts) {
 }
 
 let pass = 0, fail = 0;
+
+/** 用同一枚签名密钥为【已有 store】另签一个不同 caps 的令牌（模拟管理员给不同集成方发凭证） */
+const { createHmac } = await import("node:crypto");
+function forge(store, caps) {
+  const payload = Buffer.from(`${store}|${caps}|0`).toString("base64url");
+  const sig = createHmac("sha256", ENV.KV_SIGNING_SECRET).update(`kv1|1|${payload}`).digest().subarray(0, 12).toString("base64url");
+  return `kv1.1.${payload}.${sig}`;
+}
 async function t(name, fn) {
   calls = 0;
   try {
@@ -190,6 +208,85 @@ await t("T1-4 batchPut/batchGet 预算可控", async () => {
   assert.ok(g.kv <= 4, `batchGet 3 条 = ${g.kv} 次`);
 });
 
+/**
+ * T4：批量条数必须由预算推导（★ 这是"删掉 KV_BUDGET 变量"会立刻踩的坑）
+ * 反例：默认 budget=4 时线上产物 cacbb21 的 batchPut(5) 会先写进 4 条再抛 503，无 items 回执
+ */
+await t("T4 预算 4 时 batchPut(5) → 400 且 0 次 KV、0 条写入（修复前：写 4 条 + 503）", async () => {
+  ENV.KV_BUDGET = "4";
+  try {
+    const before = calls;
+    const r = await run("POST", "/v1/kv:batchPut?sync=1", {
+      token: TOKEN, headers: { "content-type": "application/json" },
+      body: JSON.stringify({ items: [1, 2, 3, 4, 5].map((i) => ({ key: `bt/${i}`, value: `v${i}` })) }),
+    });
+    assert.equal(r.status, 400, r.text);
+    assert.equal(r.json.error.code, "request.batch_over_budget", r.text);
+    assert.equal(calls - before, 0, `预算判定必须 0 次 KV 早退（实际 ${calls - before}）`);
+    for (let i = 1; i <= 5; i++) assert.ok(!mem.has(`v1.${STORE}.e.${Buffer.from(`bt/${i}`).toString("base64url")}`), `bt/${i} 不该被写入`);
+    const meta = await run("GET", "/meta");
+    assert.equal(meta.json.limits.batchPut, 2, `budget=4 时 /meta 该广播 2 条，实际 ${meta.json.limits.batchPut}`);
+    assert.ok(JSON.stringify(meta.json.limits).includes("batchCostModel"), "/meta 要公开成本模型");
+  } finally { ENV.KV_BUDGET = "8"; }
+});
+
+await t("T4 预算 4 时 batchGet(6) → 206 截断并明确 truncated（不再中途 503）", async () => {
+  ENV.KV_BUDGET = "4";
+  try {
+    await run("PUT", "/v1/kv/bt/one", { token: TOKEN, body: "1", headers: { "content-type": "text/plain" } });
+    const r = await run("POST", "/v1/kv:batchGet", {
+      token: TOKEN, headers: { "content-type": "application/json" },
+      body: JSON.stringify({ keys: ["bt/one", "x2", "x3", "x4", "x5", "x6"] }),
+    });
+    assert.equal(r.status, 206, r.text);
+    assert.ok(r.kv <= 4, `截断后仍不得超预算：kv=${r.kv}`);
+    assert.equal(typeof r.json.truncated, "number", "必须告诉客户端少了几条");
+    assert.ok(Array.isArray(r.json.items) && r.json.items.length + r.json.truncated === 6, r.text);
+  } finally { ENV.KV_BUDGET = "8"; }
+});
+
+await t("T4 平台中途报错 → 207 partial + 逐条 ok/code（不再静默半写）", async () => {
+  failNext = { op: "put", err: Object.assign(new Error("too frequent"), { code: "TooQuickRequests" }) };
+  const r = await run("POST", "/v1/kv:batchPut", {
+    token: TOKEN, headers: { "content-type": "application/json" },
+    body: JSON.stringify({ items: [{ key: "pp/1", value: "a" }, { key: "pp/2", value: "b" }, { key: "pp/3", value: "c" }] }),
+  });
+  assert.equal(r.status, 207, r.text);
+  assert.equal(r.json.items[0].ok, false, "第 1 条应标记失败");
+  assert.equal(r.json.items[0].code, "rate.platform_write_too_frequent", JSON.stringify(r.json.items[0]));
+  assert.equal(r.json.items[1].ok, true, "后续条目仍应处理");
+  assert.equal(r.json.written, 2, r.text);
+  assert.ok(r.kv <= 8, `kv=${r.kv}`);
+});
+
+/**
+ * T5：预算见底时的响应必须可诊断 —— 429 + retry-after + x-kv-ops + 原文 message 不被抹成
+ * "upstream storage error"（修复前：503 + x-kv-ops 头缺失 + message 被压平，客户端无法区分"我们自己拦的"和"上游炸了"）
+ */
+await t("T5 预算耗尽 → 429 + x-kv-ops + 保留原文（修复前 503 且无 x-kv-ops）", async () => {
+  ENV.KV_BUDGET = "1";
+  try {
+    const r = await run("GET", "/v1/kv/hello?full=1", { token: TOKEN });
+    assert.equal(r.status, 429, r.text);
+    assert.equal(r.json.error.code, "platform.kv_budget", r.text);
+    assert.match(r.json.error.message, /KV operation budget/, "自判错误必须保留原文，不能压成 upstream storage error");
+    assert.equal(r.headers.get("x-kv-ops"), "1", `x-kv-ops 头应等于已烧次数，实际 ${r.headers.get("x-kv-ops")}`);
+    assert.ok(r.headers.get("retry-after"), "429 必须带 Retry-After");
+    assert.equal(r.json.error.budget, 1);
+  } finally { ENV.KV_BUDGET = "8"; }
+});
+
+await t("T5 上游异常仍脱敏为 upstream storage error（不能因为 T5 把内部文案漏出去）", async () => {
+  failNext = { op: "get", err: new Error("EdgeKV internal detail: node-7 shard 3 unreachable") };
+  const r = await run("GET", "/v1/kv/hello", { token: TOKEN });
+  assert.equal(r.status, 502, r.text);
+  assert.equal(r.json.error.message, "upstream storage error", r.text);
+  assert.ok(!r.text.includes("shard 3"), "内部拓扑文案不得外泄");
+  failNext = null;
+  const okReq = await run("GET", "/v1/kv/hello", { token: TOKEN });
+  assert.equal(okReq.headers.get("x-kv-ops"), "1", "成功响应也带 x-kv-ops");
+});
+
 await t("T1-3 HEAD / 304 / DELETE / 404", async () => {
   await run("PUT", "/v1/kv/eh", { token: TOKEN, body: "abc" });
   const h = await run("HEAD", "/v1/kv/eh", { token: TOKEN });
@@ -304,6 +401,64 @@ await t("caps 限制：只读令牌不能写；缺 p 不能开公共读", async 
   assert.equal(p.status, 403, p.text);
 });
 
+/**
+ * T2 越权修复：同一 namespace 下，管理员为"只读集成方"再签一枚 caps=r 的令牌
+ * （令牌是自签 HMAC，store id 来自 payload，所以同一 store 可以有不同 caps 的令牌）
+ * 断言：只读令牌可读、**绝不能再调 DELETE /v1/stores/me 把整个 store 清空**（0 次 KV 早退）
+ */
+await t("T2 越权：caps=r 的令牌不能清空 store（修复前可删库）", async () => {
+  const roSame = forge(STORE, "r");                       // 同一个 store，只读
+  const ok = await run("PUT", "/v1/kv/t2-probe", { token: TOKEN, body: "keep", headers: { "content-type": "text/plain" } });
+  assert.equal(ok.status, 201, ok.text);
+  const rd = await run("GET", "/v1/kv/t2-probe", { token: roSame });
+  assert.equal(rd.status, 200, `只读令牌本就能读：${rd.status} ${rd.text}`);
+  for (const [name, tk] of [["r", roSame], ["p", forge(STORE, "p")], ["", forge(STORE, "")]]) {
+    const before = calls;
+    const bad = await run("DELETE", "/v1/stores/me?confirm=yes", { token: tk, headers: { "x-kv-i-really-mean-it": "yes" } });
+    assert.equal(bad.status, 403, `caps="${name}" 竟能发起清空：${bad.status} ${bad.text}`);
+    assert.equal(bad.json.error.code, "auth.scope_denied", bad.text);
+    assert.equal(calls - before, 0, `权限判定必须 0 次 KV 早退（实际 ${calls - before}）`);
+  }
+  assert.ok([...mem.keys()].some((k) => k.startsWith(`v1.${STORE}.`)), "拒绝清空后数据必须还在");
+  // 对照组：同一 store 用带 w 的令牌发出同样请求必须仍可清空（证明闸门是 caps，不是把端点写死了）
+  const s2 = (await run("POST", "/v1/stores", { headers: { "content-type": "application/json" }, body: '{"caps":"rwp"}' })).json;
+  await run("PUT", "/v1/kv/keepme", { token: s2.token, body: "1" });
+  const ro2 = forge(s2.store, "r");
+  const denied = await run("DELETE", "/v1/stores/me?confirm=yes", { token: ro2, headers: { "x-kv-i-really-mean-it": "yes" } });
+  assert.equal(denied.status, 403, denied.text);
+  const allowed = await run("DELETE", "/v1/stores/me?confirm=yes", { token: s2.token, headers: { "x-kv-i-really-mean-it": "yes" } });
+  assert.equal(allowed.status, 200, allowed.text);
+});
+
+/**
+ * T3 越权：只写令牌不得读数据 / 不得枚举 key
+ * 修复前：`:batchGet` 与 `GET /v1/kv`（列表）都没有 r 判定 → 先枚举再批量拖库，caps 分级形同虚设
+ */
+await t("T3 越权：caps=w 既不能 :batchGet 读值，也不能列表枚举 key", async () => {
+  const s3 = (await run("POST", "/v1/stores", { headers: { "content-type": "application/json" }, body: '{"caps":"w"}' })).json;
+  const wOnly = s3.token;                                  // 真·只写令牌（caps=w）
+  const wPut = await run("PUT", "/v1/kv/secret3", { token: wOnly, body: "crown-jewels", headers: { "content-type": "text/plain" } });
+  assert.equal(wPut.status, 201, wPut.text);
+
+  const single = await run("GET", "/v1/kv/secret3", { token: wOnly });
+  assert.equal(single.status, 403, "普通读有判定，这条本来就该 403");
+
+  const before = calls;
+  const bg = await run("POST", "/v1/kv:batchGet", { token: wOnly, headers: { "content-type": "application/json" }, body: JSON.stringify({ keys: ["secret3"] }) });
+  assert.equal(bg.status, 403, `:batchGet 泄漏了只写令牌的数据：${bg.status} ${bg.text.slice(0, 120)}`);
+  assert.equal(bg.json.error.code, "auth.scope_denied", bg.text);
+  assert.equal(calls - before, 0, `:batchGet 鉴权必须 0 次 KV 早退（实际 ${calls - before}）`);
+
+  const bl = calls;
+  const li = await run("GET", "/v1/kv", { token: wOnly });
+  assert.equal(li.status, 403, `列表端点泄漏 key 名：${li.status} ${li.text.slice(0, 120)}`);
+  assert.equal(calls - bl, 0, `列表鉴权必须 0 次 KV 早退（实际 ${calls - bl}）`);
+
+  const rwToken = forge(s3.store, "rw");                   // 双权令牌仍能读 + 列表
+  assert.equal((await run("POST", "/v1/kv:batchGet", { token: rwToken, headers: { "content-type": "application/json" }, body: JSON.stringify({ keys: ["secret3"] }) })).status, 200);
+  assert.equal((await run("GET", "/v1/kv", { token: rwToken })).status, 200);
+});
+
 await t("跨租户隔离：A 的令牌读不到 B 的 key（上游 U4 缺陷）", async () => {
   const rb = await run("POST", "/v1/stores", { headers: { "content-type": "application/json" }, body: '{"caps":"rwp"}' });
   const tb = rb.json.token;
@@ -386,6 +541,55 @@ await t("/debug/kv 管理员探针（验证 namespace 与原生 TTL）", async (
   assert.equal(rd.status, 200, rd.text);
   assert.equal(rd.json.exists, true);
   assert.equal(rd.json.kvOps, 1);
+});
+
+/**
+ * T6：清空的可重入性必须由断言钉住（上一轮报告把成因归错为"del 返回 false 不记账"，
+ * 实测真正的死锁来自 del 抛异常被空 catch 吞掉 → remaining 永不动）
+ */
+await t("T6 官方语义：delete resolve false 也必须出账（幽灵值不得把 remaining 钉死）", async () => {
+  const s = (await run("POST", "/v1/stores", { headers: { "content-type": "application/json" }, body: '{"caps":"rwp"}' })).json;
+  for (const k of ["gs1", "gs2", "gs3"]) await run("PUT", `/v1/kv/${k}`, { token: s.token, body: "1", headers: { "content-type": "text/plain" } });
+  await run("GET", "/v1/kv?sync=1", { token: s.token });
+  for (const key of [...mem.keys()]) if (key.startsWith(`v1.${s.store}.`)) mem.delete(key);   // 值已被外部/TTL 清掉
+  delFault = { match: "gs", mode: "false", remaining: 99 };
+  try {
+    let rounds = 0, r;
+    do { r = await run("DELETE", "/v1/stores/me?confirm=yes", { token: s.token, headers: { "x-kv-i-really-mean-it": "yes" } }); } while (r.json?.remaining > 0 && ++rounds < 8);
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.remaining, 0, `幽灵值把清空卡住了：${JSON.stringify(r.json)}`);
+    assert.ok(rounds < 8, `轮次失控(${rounds})，说明 remaining 计算有误`);
+  } finally { delFault = null; }
+});
+
+await t("T6 删除抛异常（永久性）→ 如实上报 failed+orphan，不再谎报 cleared 也不死循环", async () => {
+  const s = (await run("POST", "/v1/stores", { headers: { "content-type": "application/json" }, body: '{"caps":"rwp"}' })).json;
+  for (const k of ["px1", "px2", "px3"]) await run("PUT", `/v1/kv/${k}`, { token: s.token, body: "1", headers: { "content-type": "text/plain" } });
+  await run("GET", "/v1/kv?sync=1", { token: s.token });
+  delFault = { match: "px2", mode: "throw", remaining: 99, err: Object.assign(new Error("InvalidKey.Malformed"), { code: "InvalidKey.Malformed" }) };
+  try {
+    const r = await run("DELETE", "/v1/stores/me?confirm=yes", { token: s.token, headers: { "x-kv-i-really-mean-it": "yes" } });
+    assert.equal(r.status, 200, r.text);
+    assert.equal(r.json.remaining, 0, `永久失败的键应摘账让流程收敛：${JSON.stringify(r.json)}`);
+    assert.equal(r.json.failed?.[0]?.key, "px2", JSON.stringify(r.json));
+    assert.equal(r.json.failed[0].orphan, true, "必须标 orphan，交给 janitor ListKvs 兜底");
+    assert.ok([...mem.keys()].some((k) => k.includes(`v1.${s.store}.`)), "值确实还在（没撒谎说删掉了）");
+  } finally { delFault = null; }
+});
+
+await t("T6 删除被平台限频（瞬时）→ 保留记账进 retrying，下一轮真的清干净", async () => {
+  const s = (await run("POST", "/v1/stores", { headers: { "content-type": "application/json" }, body: '{"caps":"rwp"}' })).json;
+  for (const k of ["ty1", "ty2", "ty3"]) await run("PUT", `/v1/kv/${k}`, { token: s.token, body: "1", headers: { "content-type": "text/plain" } });
+  await run("GET", "/v1/kv?sync=1", { token: s.token });
+  delFault = { match: "ty2", mode: "throw", remaining: 1, err: Object.assign(new Error("TooManyRequests"), { code: "TooManyRequests" }) };
+  const r1 = await run("DELETE", "/v1/stores/me?confirm=yes", { token: s.token, headers: { "x-kv-i-really-mean-it": "yes" } });
+  assert.equal(r1.status, 200, r1.text);
+  assert.equal(r1.json.retrying?.[0]?.key, "ty2", `瞬时失败要进 retrying：${JSON.stringify(r1.json)}`);
+  assert.equal(r1.json.remaining, 1, "瞬时失败的键不得被摘账");
+  assert.ok(!r1.json.failed, "瞬时失败不应算 orphan");
+  const r2 = await run("DELETE", "/v1/stores/me?confirm=yes", { token: s.token, headers: { "x-kv-i-really-mean-it": "yes" } });
+  assert.equal(r2.json.remaining, 0, `重入未收敛：${JSON.stringify(r2.json)}`);
+  assert.equal([...mem.keys()].filter((k) => k.includes(s.store)).length, 0, "第二轮后该 store 应零残留");
 });
 
 await t("DELETE /v1/stores/me 分批清空到 0", async () => {
