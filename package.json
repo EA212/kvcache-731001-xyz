@@ -12,11 +12,12 @@
     "test:dist": "node test/dist-smoke.mjs",
     "test:entry": "node test/entry-smoke.mjs",
     "test:sync": "bash tools/sync-tests.sh",
-    "check": "node test/smoke.mjs && node tools/build.mjs && bash tools/sync-tests.sh && node test/entry-smoke.mjs",
+    "check": "node test/smoke.mjs && node tools/build.mjs && bash tools/sync-tests.sh && node test/entry-smoke.mjs && node tools/contract-check.mjs --offline",
     "dev": "esa-cli dev",
     "commit": "esa-cli commit",
     "deploy": "esa-cli deploy",
-    "janitor": "node tools/janitor.mjs"
+    "janitor": "node tools/janitor.mjs",
+    "test:contract": "node tools/contract-check.mjs"
   },
   "engines": {
     "node": "26"

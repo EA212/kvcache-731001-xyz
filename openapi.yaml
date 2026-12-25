@@ -810,7 +810,9 @@ components:
               value: { error: { code: auth.scope_denied, message: "token lacks cap \"r\"", retryable: false, requestId: "t9JQ" } }
 
     Unauthorized:
-      description: 缺令牌 / 令牌格式错 / 验签失败 / 已过期
+      description: |
+        缺凭证、格式错、验签失败或已过期。前提：函数变量 `KV_REQUIRE_AUTH=true`（默认）。
+        若被设为 false，数据面会退化为匿名模式（键落在 `KV_ANON_STORE` 前缀下），此时不再返回 401。
       headers:
         X-Request-Id:
           $ref: '#/components/headers/X-Request-Id'
@@ -1023,6 +1025,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/PurgeResult' }
         "400": { $ref: '#/components/responses/Error' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
         "403": { $ref: '#/components/responses/Error' }
         "429": { $ref: '#/components/responses/Error' }
 
@@ -1048,6 +1051,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/PublicState' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
         "403": { $ref: '#/components/responses/Error' }
 
   # ────────────────────────────── 列表与批处理
@@ -1077,6 +1081,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/KeyListPage' }
         "400": { $ref: '#/components/responses/Error' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
         "403": { $ref: '#/components/responses/Error' }
         "429": { $ref: '#/components/responses/Error' }
 
@@ -1108,6 +1113,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/BatchGetResult' }
         "400": { $ref: '#/components/responses/Error' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
         "403": { $ref: '#/components/responses/Error' }
         "429": { $ref: '#/components/responses/Error' }
 
@@ -1140,6 +1146,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/BatchPutResult' }
         "400": { $ref: '#/components/responses/Error' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
         "403": { $ref: '#/components/responses/Error' }
         "413": { $ref: '#/components/responses/Error' }
         "429": { $ref: '#/components/responses/Error' }
@@ -1173,6 +1180,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/BatchDeleteResult' }
         "400": { $ref: '#/components/responses/Error' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
         "403": { $ref: '#/components/responses/Error' }
         "429": { $ref: '#/components/responses/Error' }
 
@@ -1213,6 +1221,7 @@ paths:
 
         "304":
           description: "`If-None-Match` 命中 ETag（不回落数据，仍花 1 次 KV）"
+        "401": { $ref: '#/components/responses/Unauthorized' }
         "403": { $ref: '#/components/responses/Error' }
         "404": { $ref: '#/components/responses/Error' }
         "410": { $ref: '#/components/responses/Error' }
@@ -1234,6 +1243,7 @@ paths:
             X-Kv-Size: { $ref: '#/components/headers/X-Kv-Size' }
             X-Kv-Ops: { $ref: '#/components/headers/X-Kv-Ops' }
           content: {}
+        "401": { $ref: '#/components/responses/Unauthorized' }
         "403": { $ref: '#/components/responses/Error' }
         "404": { $ref: '#/components/responses/Error' }
         "429": { $ref: '#/components/responses/Error' }
@@ -1264,6 +1274,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/WriteResult' }
         "400": { $ref: '#/components/responses/Error' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
         "403": { $ref: '#/components/responses/Error' }
         "409": { $ref: '#/components/responses/Error' }
         "413": { $ref: '#/components/responses/Error' }
@@ -1289,6 +1300,8 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/WriteResult' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Error' }
         "413": { $ref: '#/components/responses/Error' }
         "429": { $ref: '#/components/responses/Error' }
 
@@ -1317,6 +1330,7 @@ paths:
                   key: { type: string }
                   deleted: { type: boolean, description: "false = 键本来就不存在（不是错误）" }
                   kvOps: { type: integer }
+        "401": { $ref: '#/components/responses/Unauthorized' }
         "403": { $ref: '#/components/responses/Error' }
         "429": { $ref: '#/components/responses/Error' }
 
