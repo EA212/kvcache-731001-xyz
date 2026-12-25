@@ -1,0 +1,437 @@
+/**
+ * kvcache-esa · 边缘函数入口（阿里云 ESA Function & Pages / Edge Routine）
+ * 上游基线：GitHub30/AwesomeKV（Cloudflare Workers KV 极简 HTTP KV）
+ * 本版按 PLAN.md 的 T1–T14 针对「站点免费套餐 + 不含中国内地加速 + KV 按量付费」重写。
+ *
+ * 设计取舍（重要）：
+ *   - 不做限流 / 熔断 / 配额账本：平台侧（智能限频、频次控制规则、一键防盗刷、额度上限）负责
+ *   - 本层只优化一件事：**每请求 1 次 KV 调用**（读=1、写=1、删=1、列=1、建号=0）
+ *   - list / TTL / metadata 三项平台 ER API 没有的能力，用「单文档索引 + 原生 expiration_ttl +
+ *     可选 m1 明细键」补齐，且后两者只在真的用到时才花调用次数
+ *
+ * 路由
+ *   GET    /                      用法与限额（0 次 KV）
+ *   GET    /healthz               探活（0）
+ *   GET    /meta                  cfg.global + 生效限额（≤1）
+ *   POST   /v1/stores             签发 store 令牌（0 次 KV：自签 HMAC）
+ *   GET    /v1/stores/me          解析令牌（0）
+ *   POST   /v1/stores/me/public   开/关公共读（1 写）
+ *   DELETE /v1/stores/me          分批清空（1 读 + ≤6 删，可重入）
+ *   PUT    /v1/kv/{key}           写（1）      ?ttl= &sync=1 立即落索引
+ *   GET    /v1/kv/{key}           读（1）      ?full=1 连元信息一起读（2）
+ *   HEAD   /v1/kv/{key}           同上不带体（1）
+ *   DELETE /v1/kv/{key}           删（1）
+ *   GET    /v1/kv?prefix=&limit=&cursor=   列表（1）
+ *   POST   /v1/kv:batchPut|batchGet|batchDelete
+ *   GET    /v1/pub/{store}/{key}  公共读（≤2，CDN 命中为 0）
+ *   GET    /{store}/{key}         同上的短别称（store id 形如 s_xxxxxxxx）
+ *   GET    /debug/echo            管理令牌：回显请求头（用于确认客户端真实 IP 头）
+ */
+import { ApiError, CORS, errorResponse, json, readConfig } from "./config.js";
+import { b64url, etagOf, randomId, utf8 } from "./codec.js";
+import { can, issue, verify } from "./tokens.js";
+import {
+  KvError, deleteValue, flushIndex, isPublic, listKeys, makeKv, maybeFlushIndex, purgeStore,
+  readBody, readValue, setPublic, trackWrite, writeValue,
+} from "./store.js";
+import { mimeOf } from "./mime.js";
+
+const RESERVED = new Set(["", "v1", "meta", "healthz", "index.json", "openapi.json", "debug", "admin", "favicon.ico", "robots.txt"]);
+
+export default {
+  async fetch(request, ctx, maybeEnv) {
+    const reqId = randomId(4);
+    const t0 = Date.now();
+    // T6-2：env 位置兼容（ESA 官方是第 3 参；流传示例里有第 2 参）
+    const env = pickEnv(maybeEnv, ctx);
+    const cfg = readConfig(env);
+    let kv = null;
+    try {
+      kv = makeKv(cfg.namespace);
+      const url = new URL(request.url);
+      const res = await route(request, url, kv, cfg, env, reqId);
+      set(res, "x-request-id", reqId);
+      set(res, "x-kv-ops", String(kv.st.ops));
+      set(res, "x-kvcache-ms", String(Date.now() - t0));
+      return res;
+    } catch (e) {
+      // T0-8：任何异常都必须变成 JSON 响应 —— 否则 ESA 返回 599 并回落兜底源站
+      const api = e instanceof ApiError || e instanceof KvError
+        ? e
+        : new ApiError(502, "platform.kv_error", String((e && e.message) || e));
+      return errorResponse(api, reqId);
+    }
+  },
+};
+
+function pickEnv(a, b) {
+  const looks = (o) => o && typeof o === "object" && ("KV_NAMESPACE" in o || "KV_SIGNING_SECRET" in o || "KV_ADMIN_TOKEN" in o);
+  if (looks(a)) return a;
+  if (looks(b)) return b;
+  return a || b || {};
+}
+const set = (res, k, v) => { try { res.headers.set(k, v); } catch {} };
+
+/* ---------------------------------------------------------------- 路由 */
+
+async function route(request, url, kv, cfg, env, reqId) {
+  const p = url.pathname;
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...CORS, "Access-Control-Max-Age": "86400" } });
+
+  if (p === "/" || p === "/index.json") return landing(cfg);
+  if (p === "/healthz") return json({ ok: 1, namespace: cfg.namespace, budget: 8, consistency: "eventual", propagationSecondsMax: 300 });
+  if (p === "/meta") return meta(cfg, kv);
+  if (p === "/debug/echo") return echo(request, cfg);
+
+  if (p.startsWith("/v1/stores")) return stores(request, url, kv, cfg);
+  if (p.startsWith("/v1/kv")) return data(request, url, kv, cfg);
+  if (p.startsWith("/v1/pub/")) return pub(request, url, kv, cfg, p.replace(/^\/v1\/pub\//, ""));
+
+  // 短别称：/{s_xxxxxxxx}/{key}
+  const seg0 = decodeURIComponent(p.split("/")[1] || "");
+  if (/^s_[A-Za-z0-9z]{4,12}$/.test(seg0) && !RESERVED.has(seg0)) {
+    const rest = p.slice(p.indexOf("/", 1) + 1);
+    if (request.method !== "GET" && request.method !== "HEAD") throw new ApiError(403, "auth.scope_denied", "short form is read-only");
+    return pub(request, url, kv, cfg, `${seg0}/${decodeURIComponent(rest)}`);
+  }
+  throw new ApiError(404, "route.not_found", `no route for ${request.method} ${p}`);
+}
+
+/* ---------------------------------------------------------------- 令牌 */
+
+function secretsOf(cfg) {
+  const s = { "1": cfg.signingSecret };
+  if (cfg.signingSecretPrev) s["2"] = cfg.signingSecretPrev;
+  if (cfg.signingSecret2) s["3"] = cfg.signingSecret2;
+  return s;
+}
+
+/** T5-2：默认要求凭证。requireAuth=false 时退化成上游 AwesomeKV 的「整站单命名空间、无鉴权」模式 */
+async function auth(request, kv, cfg, need) {
+  const token = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim()
+    || request.headers.get("x-kv-token") || "";
+  if (!token) {
+    if (cfg.requireAuth) throw new ApiError(401, "auth.missing", "Authorization: Bearer <token> required");
+    return { store: cfg.anonStore, caps: "rwp", anon: true };
+  }
+  let claims;
+  try {
+    claims = await verify(secretsOf(cfg), cfg.blockedStores, token);
+  } catch (e) {
+    throw new ApiError(401, e.code || "auth.invalid_token", e.message);
+  }
+  if (need && !can(claims.caps, need)) throw new ApiError(403, "auth.scope_denied", `token caps "${claims.caps}" lacks "${need}"`);
+  return claims;
+}
+
+async function stores(request, url, kv, cfg) {
+  const p = url.pathname;
+
+  // 创建：0 次 KV（自签令牌）
+  if (p === "/v1/stores" && request.method === "POST") {
+    if (!cfg.selfService) throw new ApiError(403, "store.closed", "self-service is disabled; operator issues tokens");
+    if (!cfg.signingSecret) throw new ApiError(500, "config.secret_missing", "KV_SIGNING_SECRET not set in function variables");
+    const body = await request.json().catch(() => ({}));
+    const caps = String(body.caps || "rwp").replace(/[^rwpa]/g, "");
+    if (!caps) throw new ApiError(400, "request.invalid", "caps must contain at least one of r/w/p");
+    const ttlDays = Math.min(3650, Math.max(0, Number(body.ttlDays) || 0));
+    const out = await issue(cfg.signingSecret, "1", caps, ttlDays);
+    return json({
+      store: out.store,
+      token: out.token,
+      caps: out.caps,
+      expires: out.exp || null,
+      baseUrl: `${url.protocol}//${url.host}`,
+      limits: { keyMaxBytes: 240, bodyMaxBytes: cfg.bodyMax, valueMaxBytes: 1_887_436 },
+      notice: "一次性返回，请立即保存；数据落在同一 namespace 的 v1.<store>.* 前缀下",
+    }, 201);
+  }
+
+  const claims = await auth(request, kv, cfg, null);
+
+  if (p === "/v1/stores/me") {
+    if (request.method === "DELETE") {
+      if (url.searchParams.get("confirm") !== "yes") throw new ApiError(400, "request.invalid", "add ?confirm=yes");
+      if (request.headers.get("x-kv-i-really-mean-it") !== "yes") throw new ApiError(400, "request.invalid", "add header x-kv-i-really-mean-it: yes");
+      const r = await purgeStore(kv, claims.store, { withMeta: url.searchParams.get("full") === "1" });
+      return json({ ...r, store: claims.store, hint: r.remaining ? "重复调用直到 remaining=0（免费套餐没有 cron；孤儿 key 由控制面 ListKvs 兜底清理）" : "cleared" }, 200);
+    }
+    if (request.method === "GET" || request.method === "HEAD") {
+      return json({ store: claims.store, caps: claims.caps, expires: claims.exp || null, anon: !!claims.anon, namespace: cfg.namespace });
+    }
+    throw new ApiError(405, "request.method", "GET or DELETE");
+  }
+
+  if (p === "/v1/stores/me/public" && request.method === "POST") {
+    if (!can(claims.caps, "p")) throw new ApiError(403, "auth.scope_denied", 'token lacks cap "p"');
+    const body = await request.json().catch(() => ({}));
+    const on = body.on !== false;
+    await setPublic(kv, claims.store, on);                 // 1 次写
+    return json({ store: claims.store, publicRead: on, url: `${url.protocol}//${url.host}/v1/pub/${claims.store}/<key>` });
+  }
+
+  throw new ApiError(404, "route.not_found", p);
+}
+
+/* ---------------------------------------------------------------- 数据面 */
+
+async function data(request, url, kv, cfg) {
+  const claims = await auth(request, kv, cfg, null);
+  const store = claims.store;
+  const sync = url.searchParams.get("sync") === "1";
+  const tail = url.pathname.replace(/^\/v1\/kv\/?/, "");
+
+  // 集合类：list / 批处理
+  if (url.pathname === "/v1/kv" || url.pathname === "/v1/kv/") {
+    if (request.method !== "GET") throw new ApiError(405, "request.method", "GET to list");
+    if (sync) { try { await listKeys(kv, store, { prefix: "__noop__" }); } catch {} await flushIndex(kv, store); }
+    const r = await listKeys(kv, store, {
+      prefix: url.searchParams.get("prefix") || "",
+      limit: Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 100)),
+      cursor: url.searchParams.get("cursor"),
+    });
+    return json({ store, ...r, kvOps: kv.st.ops });
+  }
+  if (tail.startsWith(":batch")) return batch(request, url, kv, cfg, store, claims, tail, sync);
+
+  const key = decodeURIComponent(tail);
+  if (!key) throw new ApiError(400, "request.invalid", "empty key");
+
+  const m = request.method;
+  if (m === "PUT" || m === "POST") {
+    if (!can(claims.caps, "w")) throw new ApiError(403, "auth.scope_denied", 'token lacks cap "w"');
+    const body = await readBody(request, cfg.bodyMax);
+    const ttl = clampTtl(url.searchParams.get("ttl") || request.headers.get("x-kv-ttl"));
+    const metaRaw = request.headers.get("x-kv-meta");
+    let meta = null;
+    if (metaRaw) {
+      try { meta = JSON.parse(metaRaw); } catch { throw new ApiError(400, "request.meta", "x-kv-meta must be JSON"); }
+      if (JSON.stringify(meta).length > 1024) throw new ApiError(413, "kv.meta_too_large", "x-kv-meta > 1KB");
+    }
+    const inm = request.headers.get("if-none-match");
+    if (inm === "*" && !claims.anon) {           // 尽力而为「仅新建」：+1 读
+      const prev = await readValue(kv, store, key, { full: false });
+      if (prev.found) throw new ApiError(409, "kv.condition_failed", "key already exists");
+    }
+    const r = await writeValue(kv, store, key, body, { ttl, meta, nativeTtl: cfg.nativeTtl });
+    const tag = await etagOf(body.binary ? new Uint8Array(body.buffer) : utf8(body.text));
+    trackWrite(store, key, { size: body.len, ct: body.contentType || guessCt(key, body), e: ttl ? Date.now() + ttl * 1000 : 0 });
+    if (sync) await flushIndex(kv, store); else await maybeFlushIndex(kv, store);
+    return json({
+      key, size: body.len, etag: tag, ttl: ttl || null,
+      expires: ttl ? Math.floor((Date.now() + ttl * 1000) / 1000) : null,
+      contentType: body.contentType || guessCt(key, body),
+      consistency: "eventual", propagationSecondsMax: 300,
+      kvOps: kv.st.ops,
+    }, 201, { etag: tag });
+  }
+
+  if (m === "GET" || m === "HEAD") {
+    if (!can(claims.caps, "r") && !claims.anon) throw new ApiError(403, "auth.scope_denied", 'token lacks cap "r"');
+    const full = url.searchParams.get("full") === "1";
+    const r = await readValue(kv, store, key, { full });
+    if (!r.found) throw new ApiError(r.expired ? 410 : 404, r.expired ? "kv.expired" : "kv.not_found", r.expired ? "entry expired" : "no value for key");
+    if (full) {
+      // ?full=1 → JSON 元信息视图（会多 1 次 m1 读）；值以 utf8/base64url 编码给出
+      return json({
+        key, size: r.size, etag: r.etag, contentType: r.contentType,
+        expires: r.expires || null, meta: r.meta || null,
+        value: r.bytes ? textOrB64(r.bytes) : null, kvOps: kv.st.ops,
+      }, 200, { etag: r.etag, "cache-control": "no-store" });
+    }
+    const inm = request.headers.get("if-none-match");
+    if (inm && inm === r.etag) return new Response(null, { status: 304, headers: { ...CORS, etag: r.etag } });
+    const headers = {
+      ...CORS,
+      etag: r.etag,
+      "x-kv-size": String(r.size),
+      "content-type": r.contentType || guessCt(key, { binary: false }),
+      "x-content-type-options": "nosniff",
+      "cache-control": "no-store",
+      vary: "Authorization",
+      ...(r.expires ? { "x-kv-expires": String(r.expires) } : {}),
+    };
+    if (m === "HEAD") return new Response(null, { status: 200, headers });
+    return new Response(r.bytes, { status: 200, headers });
+  }
+
+  if (m === "DELETE") {
+    if (!can(claims.caps, "w")) throw new ApiError(403, "auth.scope_denied", 'token lacks cap "w"');
+    const ok = await deleteValue(kv, store, key, { full: url.searchParams.get("full") === "1" });
+    trackWrite(store, key, {}, "del");
+    if (sync) await flushIndex(kv, store); else await maybeFlushIndex(kv, store);
+    return json({ key, deleted: !!ok, kvOps: kv.st.ops });
+  }
+
+  throw new ApiError(405, "request.method", m);
+}
+
+async function batch(request, url, kv, cfg, store, claims, kind, sync) {
+  if (request.method !== "POST") throw new ApiError(405, "request.method", "POST");
+  const body = await request.json().catch(() => ({}));
+
+  if (kind === ":batchGet") {
+    const keys = asArray(body.keys, 6);
+    const items = [];
+    for (const k of keys) {
+      const r = await readValue(kv, store, k, { full: false });
+      items.push(r.found
+        ? { key: k, status: 200, size: r.size, etag: r.etag, contentType: r.contentType, value: textOrB64(r.bytes) }
+        : { key: k, status: r.expired ? 410 : 404 });
+    }
+    return json({ items, kvOps: kv.st.ops });
+  }
+
+  if (!can(claims.caps, "w")) throw new ApiError(403, "auth.scope_denied", 'batch write needs cap "w"');
+
+  if (kind === ":batchPut") {
+    const items = Array.isArray(body.items) ? body.items.slice(0, 5) : [];
+    if (!items.length) throw new ApiError(400, "request.invalid", "items[] required (≤5)");
+    const out = [];
+    for (const it of items) {
+      const b = packValue(it);
+      await writeValue(kv, store, String(it.key), b, { ttl: clampTtl(it.ttl), meta: it.meta || null, nativeTtl: cfg.nativeTtl });
+      trackWrite(store, String(it.key), { size: b.len, ct: b.contentType || guessCt(String(it.key), b), e: it.ttl ? Date.now() + clampTtl(it.ttl) * 1000 : 0 });
+      out.push({ key: String(it.key), size: b.len, ok: true });
+    }
+    if (sync) await flushIndex(kv, store); else await maybeFlushIndex(kv, store);
+    return json({ items: out, kvOps: kv.st.ops });
+  }
+
+  if (kind === ":batchDelete") {
+    const keys = asArray(body.keys, 7);
+    let n = 0;
+    for (const k of keys) { if (await deleteValue(kv, store, k, { full: false })) n++; trackWrite(store, k, {}, "del"); }
+    if (sync) await flushIndex(kv, store); else await maybeFlushIndex(kv, store);
+    return json({ deleted: n, notFound: keys.length - n, kvOps: kv.st.ops });
+  }
+  throw new ApiError(404, "route.not_found", kind);
+}
+
+/* ---------------------------------------------------------------- 公共只读 */
+
+async function pub(request, url, kv, cfg, rest) {
+  const i = rest.indexOf("/");
+  if (i < 1) throw new ApiError(400, "request.invalid", "usage /v1/pub/{store}/{key}");
+  const store = rest.slice(0, i);
+  const key = decodeURIComponent(rest.slice(i + 1));
+  if (!/^[A-Za-z0-9_-]{4,20}$/.test(store)) throw new ApiError(400, "request.invalid", "bad store id");
+  if (!(await isPublic(store, kv))) throw new ApiError(403, "store.private", 'store public read is off (POST /v1/stores/me/public {"on":true})');
+
+  const r = await readValue(kv, store, key, { full: url.searchParams.get("full") === "1" });
+  if (!r.found) throw new ApiError(r.expired ? 410 : 404, r.expired ? "kv expired" : "kv.not_found", "no public value");
+
+  const headers = {
+    ...CORS,
+    etag: r.etag,
+    "x-kv-size": String(r.size),
+    "content-type": safePublicCt(key, r.contentType),
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "default-src 'none'; sandbox; frame-ancestors 'none'",
+    "cross-origin-resource-policy": "cross-origin",
+    "referrer-policy": "no-referrer",
+    "cache-control": "public, max-age=60, s-maxage=86400, stale-while-revalidate=3600",
+  };
+  if (url.searchParams.get("download") === "1") headers["content-disposition"] = `attachment; filename="${safeFilename(key)}"`;
+  if (request.headers.get("if-none-match") === r.etag) return new Response(null, { status: 304, headers });
+  if (request.method === "HEAD") return new Response(null, { status: 200, headers });
+  return new Response(r.bytes, { status: 200, headers });
+}
+
+/** 上游把整表 MIME 直接回传（含 html/svg/php）→ 这里只放行安全类型，其余按附件下载 */
+function safePublicCt(key, ct) {
+  const m = mimeOf(key, "");
+  if (m) return m;
+  return (ct && /^(text\/plain|application\/json)/.test(ct)) ? ct : "application/octet-stream";
+}
+const safeFilename = (key) => (key.split("/").pop() || "file").replace(/[^\w.\-]/g, "_").slice(0, 120);
+
+/* ---------------------------------------------------------------- 杂项 */
+
+function guessCt(key, body) {
+  const byExt = mimeOf(key, "");
+  if (byExt) return byExt;
+  return body.binary ? "application/octet-stream" : "text/plain; charset=utf-8";
+}
+function clampTtl(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(31536000, Math.max(5, Math.round(n)));
+}
+const asArray = (v, max) => (Array.isArray(v) ? v.slice(0, max) : (() => { throw new ApiError(400, "request.invalid", `keys[] required (≤${max})`); })());
+
+function packValue(it) {
+  if (it.encoding === "base64" || it.binary) {
+    const bin = atobUrlSafe(String(it.value ?? ""));
+    return { len: bin.length, binary: true, buffer: bin.buffer, text: "", contentType: it.contentType || null };
+  }
+  const text = typeof it.value === "object" && it.value !== null ? JSON.stringify(it.value) : String(it.value ?? "");
+  const u = utf8(text);
+  return { len: u.length, binary: false, buffer: null, text, contentType: it.contentType || null };
+}
+function atobUrlSafe(s) {
+  const std = s.replace(/-/g, "+").replace(/_/g, "/");
+  const bin = typeof globalThis.atob === "function" ? globalThis.atob(std) : Buffer.from(std, "base64").toString("binary");
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+function textOrB64(bytes) {
+  try {
+    const t = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return { encoding: "utf8", data: t };
+  } catch {
+    return { encoding: "base64url", data: b64url(bytes) };
+  }
+}
+
+async function meta(cfg, kv) {
+  let g = null;
+  try { g = JSON.parse((await kv.get("cfg.global", "text")) || "null"); } catch {}
+  return json({
+    service: "kvcache-esa", spec: "2026-12-25", namespace: cfg.namespace,
+    consistency: "eventual", propagationSecondsMax: 300,
+    kvBudgetPerRequest: 8, nativeTtl: cfg.nativeTtl,
+    limits: { bodyMaxBytes: cfg.bodyMax, keyMaxBytes: 240, listPageMax: 200, batchPut: 5, batchGet: 6, batchDelete: 7 },
+    opsModel: { create: 0, put: 1, get: 1, delete: 1, list: 1, pubRead: "0-1 (CDN cache)" },
+    plan: g?.plan || "free (site plan, overseas only)",
+    notice: g?.notice || "免费套餐：无 SLA、平台侧频控自动生效、不要当数据库用",
+  });
+}
+
+async function echo(request, cfg) {
+  const token = (request.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
+  if (!token) throw new ApiError(401, "auth.missing", "admin token required");
+  if (!cfg.adminToken || token !== cfg.adminToken) throw new ApiError(403, "auth.scope_denied", "admin only");
+  const h = {};
+  request.headers.forEach((v, k) => { h[k] = v; });
+  return json({ method: request.method, url: request.url, headers: h });
+}
+
+function landing(cfg) {
+  return json({
+    name: "kvcache-esa",
+    basedir: "/v1",
+    upstream: "GitHub30/AwesomeKV (Cloudflare Workers KV) → 本服务：阿里云 ESA 边缘函数 + Edge KV",
+    quickstart: [
+      `curl -X POST ${'$BASE'}/v1/stores -H 'content-type: application/json' -d '{"caps":"rwp"}'`,
+      `curl -X PUT  "$BASE/v1/kv/hello" -H "Authorization: Bearer $TOKEN" -H 'x-kv-ttl: 3600' --data-binary 'world'`,
+      `curl       "$BASE/v1/kv/hello" -H "Authorization: Bearer $TOKEN"`,
+      `curl       "$BASE/v1/kv?prefix=use&limit=50" -H "Authorization: Bearer $TOKEN"`,
+      `curl -X POST "$BASE/v1/stores/me/public" -H "Authorization: Bearer $TOKEN" -d '{"on":true}'`,
+      `curl -I    "$BASE/v1/pub/$STORE/hello"`,
+    ],
+    semantics: {
+      consistency: "eventual（≤300s）", readAfterWrite: "以 PUT 响应为准，别立刻回读",
+      ttl: cfg.nativeTtl ? "原生 expiration_ttl" : "软过期（信封 m1）",
+      list: "单文档索引，写后 ≤25s 或 ≥16 条才落盘；可用 ?sync=1 立刻落",
+      contentType: "由 key 扩展名推断（同上游）；需要自定义请用 X-KV-Meta（+1 次写）",
+    },
+    freePlanNotes: [
+      "KV namespace 需先在控制台/OpenAPI 建好（ER 内不能创建）",
+      "免费版函数路由 5 条：/v1/* 与 /* 各一条即可",
+      "预览域名 *.debug.er.aliyun-esa.net 带 307/token，不能当 API base",
+      "不含中国内地加速 → 无需工信部 ICP 备案",
+    ],
+  });
+}

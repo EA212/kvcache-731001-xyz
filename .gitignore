@@ -1,0 +1,9 @@
+node_modules/
+.wrangler/
+.esa/
+esa-*.zip
+*.log
+.env
+.env.*
+dev.vars
+kv.local.json

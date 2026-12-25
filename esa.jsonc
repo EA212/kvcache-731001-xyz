@@ -1,0 +1,12 @@
+{
+  // ESA「函数和 Pages」项目配置（esa-cli / 控制台导入 GitHub 时自动读取）
+  "name": "kvcache-esa",
+  "entry": "src/index.js",          // 边缘函数入口（export default { fetch(request, context, env) }）
+  "installCommand": "",              // 零依赖，无需 npm install
+  "buildCommand": "",                // 不打包，直接上传源码（多文件由 CLI 自动 bundle 入口）
+  "assets": {
+    "directory": "public",           // 可选静态目录；纯 API 服务可留空后删除该项
+    "notFoundStrategy": "404Page"
+  },
+  "compatibilityDate": "2026-12-01"
+}

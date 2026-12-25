@@ -1,0 +1,7 @@
+{
+  "kvcache": {
+    "cfg.global": "{\"plan\":\"free\",\"notice\":\"免费套餐：无 SLA，平台侧频控自动生效\"}",
+    "v1.s_demo0001.k.hello": "world",
+    "ix1.s_demo0001": "{\"v\":1,\"u\":1735000000000,\"keys\":{\"hello\":{\"k\":\"hello\",\"s\":5,\"u\":1735000000000,\"c\":\"text/plain; charset=utf-8\"}}}"
+  }
+}

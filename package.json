@@ -1,0 +1,15 @@
+{
+  "name": "kvcache-esa",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AwesomeKV 语义的 KV over HTTP 服务，运行在阿里云 ESA 边缘函数 + Edge KV（站点免费套餐）",
+  "scripts": {
+    "test": "node test/smoke.mjs",
+    "dev": "esa-cli dev",
+    "commit": "esa-cli commit",
+    "deploy": "esa-cli deploy",
+    "janitor": "node tools/janitor.mjs"
+  },
+  "engines": { "node": ">=20" }
+}
