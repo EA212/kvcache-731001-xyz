@@ -34,6 +34,24 @@ globalThis.EdgeKV = class {
   async delete(key) { return kv.delete(key); }
 };
 
+/* 内置 Cache API 桩（官方：全局 cache 对象，key 必须是 http://） */
+const edgeMap = new Map();
+globalThis.cache = {
+  async get(k) {
+    const e = edgeMap.get(k);
+    if (!e) return undefined;
+    if (Date.now() > e.exp) { edgeMap.delete(k); return undefined; }
+    return new Response(e.body.slice(), { status: 200, headers: e.headers });
+  },
+  async put(k, res) {
+    if (!res || res.status !== 200) return;
+    const buf = new Uint8Array(await res.clone().arrayBuffer());
+    const m = /max-age=(\d+)/.exec(res.headers.get("cache-control") || "");
+    edgeMap.set(k, { body: buf, headers: [...res.headers.entries()], exp: Date.now() + (m ? Number(m[1]) : 60) * 1000 });
+  },
+  async delete(k) { return edgeMap.delete(k); },
+};
+
 const target = existsSync("src/entry.js") ? "../src/entry.js" : "../src/index.js";
 const { default: handler } = await import(target);
 
@@ -43,6 +61,8 @@ const ENV = {
   KV_ADMIN_TOKEN: process.env.KV_ADMIN_TOKEN || "local-admin",
   KV_BODY_MAX: process.env.KV_BODY_MAX || "262144",
   KV_BUDGET: process.env.KV_BUDGET || "8",
+  KV_PUB_CACHE: process.env.KV_PUB_CACHE || "1",
+  KV_PUB_TTL: process.env.KV_PUB_TTL || "60",
 };
 
 const readBody = (req) => new Promise((res, rej) => {

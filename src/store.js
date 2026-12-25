@@ -224,6 +224,45 @@ export async function purgeStore(kv, store, { withMeta = false } = {}) {
   return { removed: removed.length, remaining, inIndex: leftIdx, inPending: leftPend };
 }
 
+/* ------------------------------------------------ 边缘缓存（官方内置 Cache API，不占站点「缓存规则」额度）
+ * 线上实测（2026-12-26）：不配任何站点缓存规则时，同一公共读连续两次都是 kv=2，
+ * 说明 ESA 不会自动缓存「函数作为源站」的动态响应。
+ * 官方给出的另一条路是在边缘函数里直接用内置 Cache API：
+ *   await cache.put("http://host/path", new Response(..., {headers:{ "cache-control":"max-age=60" }}))
+ * 三个必须遵守的约束（官方文档）：
+ *   1) 缓存 key 必须是 **http://** 形式的 URL（ESA 缓存引擎不接受 https:// 作 key）
+ *   2) TTL 只能靠响应里的 cache-control 设定，**不支持主动刷新** → 只适合可容忍陈旧读
+ *   3) cache 调用属于**子请求**，与 fetch 共享单次请求子请求上限 → 只用在公共读，别用在私有读写
+ *   另外：LRU，put 后不保证一定命中；并发写同一 key 可能返回 pending
+ */
+
+function cacheHandle() {
+  try {
+    if (typeof globalThis.cache === "object" && globalThis.cache) return globalThis.cache;          // ESA 文档写法
+    if (globalThis.caches?.default) return globalThis.caches.default;                                 // 标准 Cache API 写法
+    if (globalThis.caches) return globalThis.caches;
+  } catch {}
+  return null;
+}
+
+/** 只用于公共读：命中返回 Response，未命中/异常返回 null（永不抛错） */
+export async function edgeGet(cacheKey) {
+  const c = cacheHandle();
+  if (!c) return null;
+  try {
+    const hit = await c.get(cacheKey);
+    return hit && hit.status === 200 ? hit : null;
+  } catch { return null; }
+}
+
+export async function edgePut(cacheKey, response) {
+  const c = cacheHandle();
+  if (!c) return false;
+  try { await c.put(cacheKey, response.clone()); return true; } catch { return false; }
+}
+
+export const edgeAvailable = () => !!cacheHandle();
+
 /* ------------------------------------------------ 公共读开关（带内存缓存）
  * 线上实测教训（2026-12-26 闭环）：pb1 刚写成 "1"，其他 POP 要几秒～几十秒才读到，
  * 若把「关闭」状态缓存 60s，用户开完公共读会持续 403，像坏掉了一样。

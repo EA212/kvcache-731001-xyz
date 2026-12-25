@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 const PORT = 8899;
 const BASE = `http://127.0.0.1:${PORT}`;
 
-const child = spawn(process.execPath, ["test/serve.mjs", String(PORT)], { stdio: ["ignore", "pipe", "pipe"] });
+const child = spawn(process.execPath, ["test/serve.mjs", String(PORT)], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, KV_PUB_CACHE: "1", KV_PUB_TTL: "60" } });
 let out = "";
 child.stdout.on("data", (d) => (out += d));
 child.stderr.on("data", (d) => (out += d));
@@ -269,6 +269,22 @@ await step("清空 store：分批 DELETE 直到 remaining=0", async () => {
   assert.ok(guard < 80, "未收敛");
   const r2 = await fetch(`${BASE}/v1/kv/plain-note`, { headers: { authorization: `Bearer ${TK}` } });
   assert.equal(r2.status, 404);
+});
+
+await step("真实 HTTP：公共读第二次走边缘缓存（x-kv-ops=0，且不占站点缓存规则）", async () => {
+  const a = await fetch(`${BASE}/v1/pub/${ST}/img/logo.png`, { headers: { "cache-control": "no-cache" } });
+  assert.equal(a.status, 200);
+  await a.arrayBuffer();
+  const tag = a.headers.get("x-edge-cache");
+  assert.ok(["MISS", "HIT", "OFF"].includes(tag), `x-edge-cache=${tag}`);
+  const b = await fetch(`${BASE}/v1/pub/${ST}/img/logo.png?r=${Date.now()}`, { headers: { "cache-control": "no-cache" } });
+  const bb = Buffer.from(await b.arrayBuffer());
+  assert.ok(bb.length === 20008, `命中内容长度 ${bb.length}`);
+  if (tag === "MISS") {
+    assert.equal(b.headers.get("x-edge-cache"), "HIT", "第二次应命中边缘缓存");
+    assert.equal(Number(b.headers.get("x-kv-ops")), 0, `HIT 仍读 KV：${b.headers.get("x-kv-ops")}`);
+  }
+  assert.match(b.headers.get("cache-control") || "", /max-age=/);
 });
 
 await step("未知路由 404 JSON；不支持的方法 405", async () => {

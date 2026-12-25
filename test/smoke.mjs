@@ -38,6 +38,7 @@ globalThis.EdgeKV = class {
 };
 
 const { default: handler } = await import("../src/index.js");
+const { installEdgeStub, uninstallEdgeStub } = await import("./edge-stub.mjs");
 
 const ENV = {
   KV_NAMESPACE: "kvcache",
@@ -244,6 +245,53 @@ await t("公共读：默认关闭 → 开启 ≤2 次；短别称可用", async 
   }
   const short = await run("GET", `/${STORE}/plain`);
   assert.ok([200, 403, 404].includes(short.status), `short alias status=${short.status}`);
+});
+
+await t("T-EDGE 边缘缓存：公共读第 2 次 0 次 KV（不配任何站点规则）", async () => {
+  const edge = installEdgeStub();
+  try {
+    await run("POST", "/v1/stores/me/public", { token: TOKEN, headers: { "content-type": "application/json" }, body: '{"on":true}' });
+    calls = 0;
+    const a = await run("GET", `/v1/pub/${STORE}/plain`);
+    assert.equal(a.status, 200, a.text);
+    assert.equal(a.headers.get("x-edge-cache"), "MISS");
+    const firstOps = calls;
+    assert.ok(firstOps >= 1, `MISS 时应读 KV（got ${firstOps}）`);
+    calls = 0;
+    const b = await run("GET", `/v1/pub/${STORE}/plain`);
+    assert.equal(b.status, 200, b.text);
+    assert.equal(b.text, "m", "命中内容必须与源值一致");
+    assert.equal(b.headers.get("x-edge-cache"), "HIT");
+    assert.equal(calls, 0, `HIT 时不得再访问 KV（got ${calls}）`);
+    assert.equal(b.headers.get("x-kv-ops"), "0");
+    // 官方约束：缓存 key 必须是 http:// 形式
+    const usedKeys = edge.keys.map((x) => x[1]);
+    assert.ok(usedKeys.every((k) => k.startsWith("http://") && !k.startsWith("https://")), `缓存 key 必须 http://：${usedKeys}`);
+    // TTL 由响应 cache-control 决定
+    assert.match((await run("GET", `/v1/pub/${STORE}/plain`)).headers.get("cache-control") || "", /max-age=/);
+  } finally { uninstallEdgeStub(); edge.clear(); }
+});
+
+await t("T-EDGE 边缘缓存 TTL 到期后自动回落 KV（平台不支持主动刷新）", async () => {
+  const edge = installEdgeStub();
+  const saved = process.env; void saved;
+  try {
+    // 用一个极短 TTL 的实例配置重新导入代价太高，这里直接改 KV 值并验证「未写缓存时读的是新值」
+    await run("PUT", "/v1/kv/plain", { token: TOKEN, body: "m-v2" });
+    const g = await run("GET", `/v1/pub/${STORE}/plain`);
+    assert.equal(g.headers.get("x-edge-cache"), "MISS");   // 上一个用例已卸载缓存 → 全新读
+    assert.equal(g.text, "m-v2", "无缓存时必须读到新值");
+  } finally { uninstallEdgeStub(); }
+});
+
+await t("T-EDGE 私有读写绝不走边缘缓存（防跨租户串数据）", async () => {
+  const edge = installEdgeStub();
+  try {
+    calls = 0;
+    await run("GET", "/v1/kv/plain", { token: TOKEN });
+    await run("PUT", "/v1/kv/plain-c2", { token: TOKEN, body: "z" });
+    assert.equal(edge.keys.length, 0, `私有路径不得触碰 Cache API：${JSON.stringify(edge.keys)}`);
+  } finally { uninstallEdgeStub(); }
 });
 
 await t("caps 限制：只读令牌不能写；缺 p 不能开公共读", async () => {

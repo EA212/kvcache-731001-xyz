@@ -31,8 +31,8 @@ import { ApiError, CORS, errorResponse, json, readConfig } from "./config.js";
 import { b64url, etagOf, randomId, utf8 } from "./codec.js";
 import { can, issue, verify } from "./tokens.js";
 import {
-  KvError, deleteValue, flushIndex, isPublic, listKeys, makeKv, maybeFlushIndex, pendingCount,
-  purgeStore, readBody, readValue, setPublic, trackWrite, writeValue,
+  KvError, deleteValue, edgeAvailable, edgeGet, edgePut, flushIndex, isPublic, listKeys, makeKv,
+  maybeFlushIndex, pendingCount, purgeStore, readBody, readValue, setPublic, trackWrite, writeValue,
 } from "./store.js";
 import { mimeOf } from "./mime.js";
 
@@ -79,7 +79,7 @@ async function route(request, url, kv, cfg, env, reqId) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: { ...CORS, "Access-Control-Max-Age": "86400" } });
 
   if (p === "/" || p === "/index.json") return landing(cfg);
-  if (p === "/healthz") return json({ ok: 1, namespace: cfg.namespace, budget: cfg.kvBudget, consistency: "eventual", propagationSecondsMax: 300 });
+  if (p === "/healthz") return json({ ok: 1, namespace: cfg.namespace, budget: cfg.kvBudget, edgeCache: edgeAvailable(), consistency: "eventual", propagationSecondsMax: 300 });
   if (p === "/meta") return meta(cfg, kv);
   if (p === "/debug/echo") return echo(request, cfg);
   if (p === "/debug/kv") return debugKv(request, url, kv, cfg);
@@ -313,6 +313,21 @@ async function batch(request, url, kv, cfg, store, claims, kind, sync) {
 /* ---------------------------------------------------------------- 公共只读 */
 
 async function pub(request, url, kv, cfg, rest) {
+  // —— 第一层：内置 Cache API（不占站点「缓存规则」额度，纯函数侧行为）——
+  const useEdge = cfg.pubCache && cfg.pubCacheTtl > 0 && edgeAvailable() && request.method !== "HEAD";
+  // 官方约束：缓存 key 必须 http://。只把「会改变响应形态」的参数纳入 key，
+  // 其余（cache-busting 的 ?n=123 等）一律忽略，避免缓存被无意义打散。
+  const variant = [url.searchParams.get("download") === "1" ? "d" : "", url.searchParams.get("full") === "1" ? "f" : ""].filter(Boolean).join("");
+  const ckey = `http://${url.host}${url.pathname}${variant ? `?v=${variant}` : ""}`;
+  if (useEdge) {
+    const hit = await edgeGet(ckey);
+    if (hit) {
+      const out = new Response(hit.body, { status: 200, headers: hit.headers });
+      out.headers.set("x-edge-cache", "HIT");
+      out.headers.set("x-kv-ops", "0");
+      return out;
+    }
+  }
   const i = rest.indexOf("/");
   if (i < 1) throw new ApiError(400, "request.invalid", "usage /v1/pub/{store}/{key}");
   const store = rest.slice(0, i);
@@ -337,7 +352,13 @@ async function pub(request, url, kv, cfg, rest) {
   if (url.searchParams.get("download") === "1") headers["content-disposition"] = `attachment; filename="${safeFilename(key)}"`;
   if (request.headers.get("if-none-match") === r.etag) return new Response(null, { status: 304, headers });
   if (request.method === "HEAD") return new Response(null, { status: 200, headers });
-  return new Response(r.bytes, { status: 200, headers });
+  headers["x-edge-cache"] = useEdge ? "MISS" : "OFF";
+  const out = new Response(r.bytes, { status: 200, headers });
+  if (useEdge) {
+    out.headers.set("cache-control", `public, max-age=${cfg.pubCacheTtl}, s-maxage=${cfg.pubCacheTtl}`);
+    try { await edgePut(ckey, out); } catch {}
+  }
+  return out;
 }
 
 /** 上游把整表 MIME 直接回传（含 html/svg/php）→ 这里只放行安全类型，其余按附件下载 */
@@ -395,6 +416,7 @@ async function meta(cfg, kv) {
     service: "kvcache-esa", spec: "2026-12-25", namespace: cfg.namespace,
     consistency: "eventual", propagationSecondsMax: 300,
     kvBudgetPerRequest: kvBudgetOf(kv), nativeTtl: cfg.nativeTtl,
+    edgeCache: { available: edgeAvailable(), enabled: cfg.pubCache, ttlSeconds: cfg.pubCacheTtl, appliesTo: "/v1/pub/* only" },
     limits: { bodyMaxBytes: cfg.bodyMax, keyMaxBytes: 240, listPageMax: 200, batchPut: 5, batchGet: 6, batchDelete: 7 },
     opsModel: { create: 0, put: 1, get: 1, delete: 1, list: 1, pubRead: "0-1 (CDN cache)" },
     plan: g?.plan || "free (site plan, overseas only)",

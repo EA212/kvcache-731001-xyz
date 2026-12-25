@@ -53,6 +53,9 @@ export function readConfig(env = {}) {
     // 官方两处口径不同：计费页「免费版 KV 请求数 ≤10 次」；函数和Pages 使用限制「子请求数量 4 个」。
     // 取保守值，可用函数变量 KV_BUDGET 调整（1–10）。
     kvBudget: Math.min(10, Math.max(1, num(g("KV_BUDGET"), 4))),
+    // 边缘缓存（内置 Cache API）：只作用于 /v1/pub/*，0 条站点规则即可，见 store.js 注释
+    pubCache: bool(g("KV_PUB_CACHE"), true),
+    pubCacheTtl: Math.min(86400, Math.max(10, num(g("KV_PUB_TTL"), 60))),
     anonStore: String(g("KV_ANON_STORE") || "s_anon00"),
   };
 }
