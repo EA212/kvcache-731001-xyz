@@ -130,7 +130,7 @@ esa.jsonc kv.json  项目配置与本地调试 mock
 | `KV_ADMIN_TOKEN` | 同上再生成一个 | ✅ | 建议（管理/自检端点） |
 | `KV_NAMESPACE` | `kvcache` | 否 | 否（默认即 kvcache） |
 | `KV_BUDGET` | `4`（实测平台宽容后改 8） | 否 | 否 |
-| `KV_NATIVE_TTL` | `true`（真机验证 V-1 后定） | 否 | 否 |
+| `KV_NATIVE_TTL` | `false`（V-1 已真机定案：ER 侧 put 无 TTL，三种参数名都被忽略） | 否 | 否 |
 | `KV_BODY_MAX` | `262144` | 否 | 否 |
 | `KV_SELF_SERVICE` | `true`（想只自己发号就 `false`） | 否 | 否 |
 | `KV_REQUIRE_AUTH` | `true` | 否 | 否 |
@@ -203,4 +203,4 @@ curl -sI $KV_BASE/v1/kv/greeting -H "authorization: Bearer $KV_TOKEN" | grep -i 
 ## 7. 状态
 
 - `node test/smoke.mjs` → 24 passed / 0 failed（含 KV 调用次数断言、跨租户隔离、二进制保真、平台错误码 429 映射、预算守卫）。
-- 待真机验证（沙箱无法覆盖，见 PLAN.md §待验证）：`expiration_ttl` 在 ER 侧是否真生效、免费版是否允许子域名直接建站、客户端真实 IP 的头名、KV 未捕获异常的 599 行为。
+- 待真机验证（沙箱无法覆盖，见 PLAN.md §待验证）：~~`expiration_ttl` 在 ER 侧是否真生效~~**已定案：不生效**（三种参数名同传仍被忽略 → 默认 `KV_NATIVE_TTL=false`，真删靠 DELETE / janitor expire）；免费版是否允许子域名直接建站、客户端真实 IP 的头名、KV 未捕获异常的 599 行为。

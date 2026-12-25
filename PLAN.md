@@ -10,7 +10,7 @@
 | 最终一致：典型几秒～十几秒，最迟 300 s 同步全球 | 边缘存储入门（2026-12-17） |
 | 免费套餐：边缘函数 10 万请求/天、函数路由 5 条、缓存规则 5 条、频次控制 1 条、智能限频/一键防盗刷支持、Let's Encrypt 5 张证书、**边缘存储按量付费**、无 SLA、无工单 | 套餐功能对比（2026-10-28） |
 | 写类请求单价约为读的 **9 倍**（0.7 元/百万次读 vs 6.5 元/百万次 PUT/DELETE/LIST），存储按 GB·小时计 | 计算套餐计费页单价表 / EdgeKV 计费（同比例） |
-| OpenAPI 侧 `PutKv/BatchPutKv` 支持 `ExpirationTtl`；社区生产代码用 `edgeKv.put(k,v,{expiration_ttl})`（文档未记载，需实测） | PutKv（2026-12-14）/ 第三方 ESA 生产代码 |
+| OpenAPI 侧 `PutKv/BatchPutKv` 支持 `ExpirationTtl`；社区生产代码用 `edgeKv.put(k,v,{expiration_ttl})`（文档未记载，**2026-12-25 真机实测：ER 侧静默忽略，三种拼法都不生效**） | PutKv（2026-12-14）/ 第三方 ESA 生产代码 / test/ttl-probe.mjs |
 | **函数单次执行 fetch 子请求 = 4 个**（与计费页「免费 KV 请求 ≤10」口径不一致 → 预算做成变量，默认 4） | 函数和Pages 使用限制（2026-11-23） |
 | **网关等待函数 10 秒**，超时客户端 504；函数响应上限 120 秒；代码包 4 MB | 函数和Pages 使用限制（2026-11-23） |
 | Pages：2000 文件 / 单文件 25 MB / 部署包 1024 MB；**云函数**：包 250 MB、300 秒、Node 20.x、部分 Region | 函数和Pages（2026-11-23） |
@@ -131,7 +131,7 @@
 
 | # | 验证项 | 方法 | 影响 |
 |---|---|---|---|
-| V-1 | `edgeKv.put(k,v,{expiration_ttl:n})` 是否真生效 | 部署后 `PUT ?ttl=6`，等 10 秒再 `GET` 期望 404；再用 OpenAPI `GetKvDetail` 看 `ExpirationTtl` | 生效 → TTL 零额外调用；不生效 → 设 `KV_NATIVE_TTL=false` 走软过期（+1 次写） |
+| V-1 | ~~`edgeKv.put(k,v,{expiration_ttl:n})` 是否真生效~~ **已真机定案：不生效** | 2026-12-25 线上 store 实测：写入时同时传 `expiration_ttl` / `expirationTtl` / `expiration` 三种拼法，`ttl=10s` 的键先确认可读、26s 后 GET 仍 200（响应带 x-kv-ops → 函数确实执行，不是边缘缓存假象） | 结论：**默认改为 `KV_NATIVE_TTL=false`**（值键不过期 + m1 软过期信封，比值多活 300s）；`list`/`?full=1` 能识别过期，但键不会自动释放 → 真删靠 `DELETE` 或 `janitor expire`（OpenAPI 才有 ExpirationTtl 背书） |
 | V-2 | ER 侧 key 字符集真实边界 | 试着写含 `.`、`~`、`:` 的 key | 若允许，`codec.js` 可放开直存比例（省一次 base64 变换与长度） |
 | V-3 | 客户端真实 IP 的头名 | `GET /debug/echo`（带 `KV_ADMIN_TOKEN`）从多地看回显 | 决定平台频次控制规则的「特征」如何配 |
 | V-4 | 单次调用 KV ≤10 的确切表现（报错还是静默失败） | 临时把 budget 调到 12 跑 batchGet | 确认 T1-7 的守卫数值是否保守 |
