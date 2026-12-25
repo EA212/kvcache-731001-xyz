@@ -11,6 +11,7 @@ let calls = 0;
 let failNext = null;
 let delFault = null;   // T6 用：删除动作的故障注入
 let lastPutOpts = null; // T7 用：捕获真正传给运行时 edgeKv.put 的第三个参数
+const putCalls = [];        // T7 用：一次请求里的全部 put（值键 / m1 信封 / 索引）
 
 globalThis.EdgeKV = class {
   constructor({ namespace }) { this.ns = namespace; }
@@ -30,6 +31,7 @@ globalThis.EdgeKV = class {
   async put(key, value, opts) {
     calls++;
     lastPutOpts = opts;   // T7：断言真的把 TTL 传给了运行时（两参调用时为 undefined）
+    putCalls.push({ key, opts });
     if (failNext && failNext.op === "put") { const e = failNext.err; failNext = null; throw e; }
     if (typeof value === "string") mem.set(key, { value, kind: "text" });
     else if (value instanceof ArrayBuffer) mem.set(key, { value, kind: "buf" });
@@ -104,6 +106,7 @@ const PHYSICAL_OK = /^[A-Za-z0-9_.-]+$/;
 console.log("kvcache-esa · 回归测试（ESA 免费套餐口径）\n");
 
 let TOKEN = "", STORE = "";
+let T4 = "", STORE4 = "";
 
 await t("T0-3 创建 store 不产生任何 KV 调用（自签令牌）", async () => {
   const r = await run("POST", "/v1/stores", { headers: { "content-type": "application/json" }, body: JSON.stringify({ caps: "rwp" }) });
@@ -199,24 +202,63 @@ await t("U2 修复：query 参数不再污染 key", async () => {
  * T7：真机实测 expiration_ttl（snake_case）被运行时**静默忽略** → 写侧必须把三种拼法都递上去，
  * 让"平台认哪种"这件事由运行时决定，而不是我们猜；同时守住"无 TTL 的写绝不携带任何过期参数"。
  */
-await t("T7 TTL 参数必须三种拼法一起传给运行时（实测 snake_case 不生效）", async () => {
+/**
+ * T7 真机定案：边缘函数侧**没有**原生 TTL（expiration_ttl / expirationTtl / expiration 三种拼法
+ * 一起传给 put，键在 TTL 之后仍读得到）→ 默认 nativeTtl=false，改走"值键不过期 + m1 记过期"的软过期。
+ * 两条路径都要守住，因为 KV_NATIVE_TTL 还能被函数变量打开（别把它当"平台支持"的证据）。
+ */
+await t("T7 软过期（默认）：值键不带 TTL，信封 m1 带三种拼法且比值多活 300s", async () => {
   const t0 = Math.floor(Date.now() / 1000);
-  const w = await run("PUT", "/v1/kv/ttl-opt-probe?ttl=600", { token: TOKEN, body: "x" });
+  putCalls.length = 0;
+  const w = await run("PUT", "/v1/kv/ttl-soft?ttl=600", { token: TOKEN, body: "x" });
   assert.equal(w.status, 201, w.text);
-  assert.equal(lastPutOpts && lastPutOpts.expiration_ttl, 600, `snake_case 缺失：${JSON.stringify(lastPutOpts)}`);
-  assert.equal(lastPutOpts.expirationTtl, 600, `camelCase 缺失：${JSON.stringify(lastPutOpts)}`);
-  assert.ok(lastPutOpts.expiration >= t0 + 599 && lastPutOpts.expiration <= t0 + 601, `expiration 绝对时间戳异常：${lastPutOpts.expiration}`);
-  await run("PUT", "/v1/kv/ttl-opt-none", { token: TOKEN, body: "x" });
-  assert.equal(lastPutOpts, undefined, `无 ttl 的写必须用 put(key,value) 两参形式，实际 ${JSON.stringify(lastPutOpts)}`);
+  const val = putCalls.find((c) => c.key.startsWith(`v1.${STORE}.`));
+  const env = putCalls.find((c) => c.key.startsWith(`m1.${STORE}.`));
+  assert.ok(val && val.opts === undefined, `nativeTtl=false 时值键不得附带过期参数：${JSON.stringify(val && val.opts)}`);
+  assert.ok(env, `必须写 m1 信封记录过期：${JSON.stringify(putCalls.map((c) => c.key))}`);
+  assert.equal(env.opts.expiration_ttl, 900, JSON.stringify(env.opts));
+  assert.equal(env.opts.expirationTtl, 900, "缺 camelCase 拼法");
+  assert.ok(env.opts.expiration >= t0 + 899 && env.opts.expiration <= t0 + 901, `绝对时间戳异常：${env.opts.expiration}`);
+  assert.equal(w.json.ttlEnforced, false, "`ttlEnforced 必须为 false（不再谎报平台会删键）");
+  assert.equal(w.json.expires, null, "软过期模式下不能返回平台背书的 expires");
+  assert.equal(w.json.softExpiresAt, t0 + 600, w.text);
+});
+
+await t("T7 显式 nativeTtl=true 时：把三种拼法都传给值键（供平台哪天支持时直接生效）", async () => {
+  const t0 = Math.floor(Date.now() / 1000);
+  ENV.KV_NATIVE_TTL = "true";
+  try {
+    putCalls.length = 0;
+    const w = await run("PUT", "/v1/kv/ttl-native?ttl=600", { token: TOKEN, body: "x" });
+    assert.equal(w.status, 201, w.text);
+    const val = putCalls.find((c) => c.key.startsWith(`v1.${STORE}.`));
+    assert.equal(val.opts.expiration_ttl, 600, JSON.stringify(val.opts));
+    assert.equal(val.opts.expirationTtl, 600, JSON.stringify(val.opts));
+    assert.ok(val.opts.expiration >= t0 + 599 && val.opts.expiration <= t0 + 601, JSON.stringify(val.opts));
+    assert.ok(!putCalls.some((c) => c.key.startsWith(`m1.${STORE}.`)), "原生模式下不该再花一次写 m1");
+    assert.equal(w.json.ttlEnforced, true);
+  } finally { delete ENV.KV_NATIVE_TTL; }
+});
+
+await t("T7 无 ttl 无 meta 的写只花 1 次、且不带任何过期参数", async () => {
+  putCalls.length = 0;
+  const w = await run("PUT", "/v1/kv/ttl-none", { token: TOKEN, body: "x" });
+  assert.equal(w.status, 201, w.text);
+  assert.equal(putCalls.length, 1, `应只有 1 次 put：${JSON.stringify(putCalls.map((c) => c.key))}`);
+  assert.equal(putCalls[0].opts, undefined, JSON.stringify(putCalls[0]));
+  assert.equal(w.json.ttl, null);
+  assert.equal(w.json.softExpiresAt, null);
 });
 
 await t("T0-4 索引惰性：连续写不产生索引 KV 调用，list 仍 1 次", async () => {
-  mem.clear();
+  // 用独立 store：pending 攒批阈值是 16 条，共用 STORE 会被前面用例的写入污染成"提前落盘"
+  const t4 = (await run("POST", "/v1/stores", { headers: { "content-type": "application/json" }, body: '{"caps":"rwp"}' })).json;
+  STORE4 = t4.store; T4 = t4.token;
   for (let i = 0; i < 5; i++) {
-    const w = await run("PUT", `/v1/kv/pre/${i}`, { token: TOKEN, body: `n${i}` });
+    const w = await run("PUT", `/v1/kv/pre/${i}`, { token: T4, body: `n${i}` });
     assert.equal(w.kv, 1, `第 ${i} 次写用了 ${w.kv} 次 KV`);
   }
-  const l = await run("GET", "/v1/kv?prefix=pre/&limit=10", { token: TOKEN });
+  const l = await run("GET", "/v1/kv?prefix=pre/&limit=10", { token: T4});
   assert.equal(l.status, 200, l.text);
   assert.equal(l.kv, 1, `list kv=${l.kv}`);
   assert.equal(l.json.keys.length, 5, `list 必须看到 pending 中的写入（实际 ${l.json.keys.length}）`);
@@ -224,11 +266,11 @@ await t("T0-4 索引惰性：连续写不产生索引 KV 调用，list 仍 1 次
 });
 
 await t("T0-4 ?sync=1 落盘索引，模拟 isolate 重启后仍可见", async () => {
-  const s = await run("GET", "/v1/kv?sync=1&prefix=pre/", { token: TOKEN });
+  const s = await run("GET", "/v1/kv?sync=1&prefix=pre/", { token: T4 });
   assert.equal(s.status, 200, s.text);
-  assert.ok(mem.has(`ix1.${STORE}`), "索引文档应已写入");
+  assert.ok(mem.has(`ix1.${STORE4}`), "索引文档应已写入");
   for (const k of [...mem.keys()]) if (k.startsWith("v1.")) mem.delete(k);   // 模拟 isolate 丢失 + 值仍在的场景
-  const g = await run("GET", "/v1/kv?prefix=pre/", { token: TOKEN });
+  const g = await run("GET", "/v1/kv?prefix=pre/", { token: T4 });
   assert.equal(g.json.keys.length, 5, `仅靠索引文档应能列出（实际 ${g.json.keys.length}）`);
 });
 
@@ -239,7 +281,8 @@ await t("T1-4 batchPut/batchGet 预算可控", async () => {
   });
   assert.equal(p.status, 200, p.text);
   assert.equal(p.json.items.length, 3);
-  assert.ok(p.kv <= 5, `3 条批量写 + 索引一次读回 = ${p.kv}，必须 ≤5`);
+  // 其中 b/3 带 ttl：真机证明边缘函数侧无原生 TTL（T7）→ 该条要多花 1 次写 m1 信封
+  assert.ok(p.kv <= 6, `3 条批量写（1 条带 ttl = 2 次）+ 索引读回 2 次 = ${p.kv}，必须 ≤6`);
 
   const g = await run("POST", "/v1/kv:batchGet", { token: TOKEN, headers: { "content-type": "application/json" }, body: JSON.stringify({ keys: ["b/1", "b/2", "nope"] }) });
   assert.equal(g.status, 200, g.text);

@@ -242,8 +242,13 @@ async function data(request, url, kv, cfg) {
     trackWrite(store, key, { size: body.len, ct: body.contentType || guessCt(key, body), e: ttl ? Date.now() + ttl * 1000 : 0 });
     if (sync) await flushIndex(kv, store); else await maybeFlushIndex(kv, store);
     return json({
-      key, size: body.len, etag: tag, ttl: ttl || null,
-      expires: ttl ? Math.floor((Date.now() + ttl * 1000) / 1000) : null,
+      key, size: body.len, etag: tag,
+      ttl: ttl || null,
+      // T7 真机结论（三拼法均被忽略）：平台不会自己删键 → 不能再声称 expires
+      ttlEnforced: !!cfg.nativeTtl,
+      expires: cfg.nativeTtl && ttl ? Math.floor((Date.now() + ttl * 1000) / 1000) : null,
+      softExpiresAt: !cfg.nativeTtl && ttl ? Math.floor((Date.now() + ttl * 1000) / 1000) : null,
+      ttlNote: ttl && !cfg.nativeTtl ? "边缘函数侧无原生 TTL：此键的过期只在 list/?full=1 视图可见，需 janitor expire 或自行 DELETE 才真正释放存储" : undefined,
       contentType: body.contentType || guessCt(key, body),
       consistency: "eventual", propagationSecondsMax: 300,
       kvOps: kv.st.ops,
@@ -527,6 +532,13 @@ async function meta(cfg, kv) {
     service: "kvcache-esa", spec: "2026-12-26", namespace: cfg.namespace,
     consistency: "eventual", propagationSecondsMax: 300,
     kvBudgetPerRequest: kvBudgetOf(kv), nativeTtl: cfg.nativeTtl,
+    ttlCapability: {
+      edgeRuntimeNativeTtl: false,                     // 真机实测（2026-12-25）：三种拼法全被忽略
+      verifiedBy: "test/ttl-probe.mjs",
+      note: "边缘函数侧 put(key,value) 无 TTL 参数；OpenAPI PutKv 的 ExpirationTtl 才有背书",
+      howExpiredWorks: "写 ttl → 另外存 m1 信封（软过期）+ 索引 x 标记；list/?full=1 可识别，真删靠 janitor expire 或 DELETE",
+    },
+
     // 版本指纹：用于确认线上跑的是哪一版（发布后先轮询这个字段，再跑 TTL 复测，避免假阴性）
     ttlProbeOptions: ["expiration_ttl", "expirationTtl", "expiration"],
     edgeCache: { available: edgeAvailable(), enabled: cfg.pubCache, ttlSeconds: cfg.pubCacheTtl, appliesTo: "/v1/pub/* only" },
@@ -622,7 +634,10 @@ function landing(cfg) {
     ],
     semantics: {
       consistency: "eventual（≤300s）", readAfterWrite: "以 PUT 响应为准，别立刻回读",
-      ttl: cfg.nativeTtl ? "原生 expiration_ttl" : "软过期（信封 m1）",
+      ttl: cfg.nativeTtl
+        ? "原生 expiration_ttl（注意：真机实测边缘函数侧被忽略，见 /meta.ttlCapability）"
+        : "软过期：值键 + m1 信封记 expiresAt；list/?full=1 会识别为过期，但**不会自动删键**（需 janitor expire 或 DELETE）",
+
       list: "单文档索引，写后 ≤25s 或 ≥16 条才落盘；可用 ?sync=1 立刻落",
       contentType: "由 key 扩展名推断（同上游）；需要自定义请用 X-KV-Meta（+1 次写）",
     },

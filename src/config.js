@@ -68,7 +68,15 @@ export function readConfig(env = {}) {
     })(),
     requireAuth: bool(g("KV_REQUIRE_AUTH"), true),
     selfService: bool(g("KV_SELF_SERVICE"), true),
-    nativeTtl: bool(g("KV_NATIVE_TTL"), true),
+    // ★ T7 真机定案（2026-12-25，kvcache.731001.xyz，临时 store s_Hy0KOgvA / s_LbCDUorB）：
+    //   带 ttl=10 的写入，先把键确认可读（排除跨 POP 同步延迟的假阴性），26s 后 GET 仍 200。
+    //   写侧当时已同时传 expiration_ttl / expirationTtl / expiration 三种拼法 → **全部被运行时忽略**。
+    //   官方《KV 存储》API 页也只写 put(key, value)，TTL 仅 OpenAPI PutKv 的 ExpirationTtl 有背书。
+    //   ⇒ 边缘函数侧没有 TTL 能力。默认改为 false：ttl>0 时写 m1 软过期信封（代价 +1 次写），
+    //     这样 list / ?full=1 至少能识别并过滤过期项；真正删除靠 `tools/janitor.mjs expire`。
+    //     把默认设回 true 之前必须先重跑 test/ttl-probe.mjs——别拿文档当证据。
+    nativeTtl: bool(g("KV_NATIVE_TTL"), false),
+
     bodyMax: Math.min(1_800_000, Math.max(1024, num(g("KV_BODY_MAX"), 256 * 1024))),
     // ★ T8：单次调用的 KV 次数预算——唯一真源 DEFAULT_KV_BUDGET
     //   官方《计费说明》(2026-11-23)：免费版单次函数调用 KV ≤10 次；取 8 是给索引写回留余量
