@@ -124,7 +124,7 @@ esa.jsonc kv.json  项目配置与本地调试 mock
 
 | 键 | 值（示例/生成方式） | 加密存储 | 必填 |
 |---|---|---|---|
-| `KV_SIGNING_SECRET` | `node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"` | ✅ | 是（丢了=令牌全废） |
+| `KV_SIGNING_SECRET` | 43 位 base64url，自生成：`node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"` | ✅ | 是。**控制台不接受空值，必须填**；改了要重新发布版本，否则旧令牌全部验签失败 |
 | `KV_ADMIN_TOKEN` | 同上再生成一个 | ✅ | 建议（管理/自检端点） |
 | `KV_NAMESPACE` | `kvcache` | 否 | 否（默认即 kvcache） |
 | `KV_BUDGET` | `4`（实测平台宽容后改 8） | 否 | 否 |
@@ -133,6 +133,11 @@ esa.jsonc kv.json  项目配置与本地调试 mock
 | `KV_SELF_SERVICE` | `true`（想只自己发号就 `false`） | 否 | 否 |
 | `KV_REQUIRE_AUTH` | `true` | 否 | 否 |
 | `KV_BLOCKED_STORES` | **留空**（填 `null` 也会被当空处理，但别养成习惯）；封禁时填 `s_xxx,s_yyy` | 否 | 否 |
+
+> ⚠️ 抄写密钥时小心易混字符：base64url 里的 `0`(零)/`O`(大写欧)、`1`/`l`(小写L)、`B`/`8` 肉眼难分。
+> 本服务是「自签自验」，**只要控制台里那份前后一致就能用**，不必和任何聊天里贴出的值相同；
+> 真打错了只会导致该版本签发的令牌全部失效（重新发布即可）。若担心，改用无歧义字符版本：
+> `node -e "const c=require('crypto');const A='abcdefghjkmnpqrstuvwxyz23456789';let s='';for(let i=0;i<40;i++)s+=A[c.randomBytes(1)[0]%A.length];console.log(s)"`
 
 ### 4.4 触发入口与规则（免费额度：函数路由 5 条 / 缓存规则 5 条 / 频次控制 1 条 / LE 证书 5 张）
 
