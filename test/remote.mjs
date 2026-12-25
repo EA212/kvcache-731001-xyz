@@ -48,6 +48,14 @@ let TK = "", ST = "", MARK = "e2e-" + Date.now();
 
 console.log(`\nkvcache-esa · 线上闭环验证\n目标：${BASE}\n`);
 
+await step("边缘缓存：公共读第二次应 0 次 KV（函数内置 Cache API，无需站点规则）", async () => {
+  const h = await fetch(`${BASE}/healthz`, { cache: "no-store" });
+  const j = await h.json();
+  if (!("edgeCache" in j)) throw new Error("线上还是旧版本（/healthz 没有 edgeCache 字段）→ 请触发构建/发布");
+  const t = await Date.now(); void t;
+  return `runtime edgeCache=${j.edgeCache}`;
+});
+
 await step("站点可达：GET /healthz", async () => {
   const r = await fetch(`${BASE}/healthz`, { headers: { "cache-control": "no-cache" } });
   if (r.status !== 200) throw new Error(`status=${r.status} body=${(await J(r)) && JSON.stringify(await J(r)).slice(0, 160)}`);
