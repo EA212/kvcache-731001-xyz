@@ -206,7 +206,7 @@ export async function purgeStore(kv, store, { withMeta = false } = {}) {
   const batch = [...names].slice(0, room);
   const removed = [];
   for (const k of batch) {
-    try { await kv.del(physKey(store, "v1", k)); if (withMeta) await kv.del(physKey(store, "m1", k)); removed.push(k); } catch {}
+    try { await kv.del(physKey(store, "v1", k)); if (withMeta) { try { await kv.del(physKey(store, "m1", k)); } catch {} } removed.push(k); } catch {}
   }
   for (const k of removed) { delete doc.keys[k]; if (m) m.delete(k); }
   const leftIdx = Object.keys(doc.keys).filter((k) => !removed.includes(k)).length;
@@ -224,16 +224,22 @@ export async function purgeStore(kv, store, { withMeta = false } = {}) {
   return { removed: removed.length, remaining, inIndex: leftIdx, inPending: leftPend };
 }
 
-/* ------------------------------------------------ 公共读开关（带内存缓存） */
+/* ------------------------------------------------ 公共读开关（带内存缓存）
+ * 线上实测教训（2026-12-26 闭环）：pb1 刚写成 "1"，其他 POP 要几秒～几十秒才读到，
+ * 若把「关闭」状态缓存 60s，用户开完公共读会持续 403，像坏掉了一样。
+ * → 只缓存可信的稳定状态：开=60s，关=5s（关是默认值，读不到就当关，不需要长时间记忆）
+ */
 
 const pubCache = new Map(); // store → { v, at }
-const PUB_TTL = 60_000;
+const PUB_TTL_ON = 60_000;
+const PUB_TTL_OFF = 5_000;
 
 export function invalidatePublic(store) { pubCache.delete(store); }
 
 export async function isPublic(store, kv) {
   const e = pubCache.get(store);
-  if (e && Date.now() - e.at < PUB_TTL) return e.v;
+  const life = e && e.v ? PUB_TTL_ON : PUB_TTL_OFF;
+  if (e && Date.now() - e.at < life) return e.v;
   let v = false;
   try { v = (await kv.get(K.public(store), "text")) === "1"; } catch {}
   if (pubCache.size > 400) pubCache.clear();

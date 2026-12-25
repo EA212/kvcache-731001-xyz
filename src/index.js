@@ -31,8 +31,8 @@ import { ApiError, CORS, errorResponse, json, readConfig } from "./config.js";
 import { b64url, etagOf, randomId, utf8 } from "./codec.js";
 import { can, issue, verify } from "./tokens.js";
 import {
-  KvError, deleteValue, flushIndex, isPublic, listKeys, makeKv, maybeFlushIndex, purgeStore,
-  readBody, readValue, setPublic, trackWrite, writeValue,
+  KvError, deleteValue, flushIndex, isPublic, listKeys, makeKv, maybeFlushIndex, pendingCount,
+  purgeStore, readBody, readValue, setPublic, trackWrite, writeValue,
 } from "./store.js";
 import { mimeOf } from "./mime.js";
 
@@ -168,7 +168,8 @@ async function stores(request, url, kv, cfg) {
     const body = await request.json().catch(() => ({}));
     const on = body.on !== false;
     await setPublic(kv, claims.store, on);                 // 1 次写
-    return json({ store: claims.store, publicRead: on, url: `${url.protocol}//${url.host}/v1/pub/${claims.store}/<key>` });
+    return json({ store: claims.store, publicRead: on, url: `${url.protocol}//${url.host}/v1/pub/${claims.store}/<key>`,
+      notice: "其他边缘节点最长 300 秒内生效，期间可能仍返回 403" });
   }
 
   throw new ApiError(404, "route.not_found", p);
@@ -191,7 +192,7 @@ async function data(request, url, kv, cfg) {
       limit: Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 100)),
       cursor: url.searchParams.get("cursor"),
     });
-    return json({ store, ...r, kvOps: kv.st.ops });
+    return json({ store, ...r, pendingWrites: pendingCount(store), kvOps: kv.st.ops });
   }
   if (tail.startsWith(":batch")) return batch(request, url, kv, cfg, store, claims, tail, sync);
 
