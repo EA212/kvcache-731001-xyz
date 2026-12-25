@@ -1,0 +1,1389 @@
+openapi: 3.1.0
+
+# ============================================================================
+# kvcache-esa —— 接口契约（唯一权威来源）
+# 本文件取代 README 描述接口；改接口必须同时改这里，CI 以 src/*.js 的实际行为为准。
+# 生成依据：src/index.js 路由 + src/config.js 错误信封 + src/store.js 成本模型
+# 校验口径：test/smoke.mjs / test/entry-smoke.mjs（51 条断言，含每请求 KV 调用次数）
+# 最近一次对生产 https://kvcache.731001.xyz 的契约复核：2026-12-26（d94baf2）
+# ============================================================================
+
+info:
+  title: kvcache-esa — KV over HTTP（阿里云 ESA 边缘函数 + Edge KV）
+  summary: AwesomeKV 语义的键值存储 HTTP 接口；值原样存、按 key 扩展名给 Content-Type、自签令牌鉴权
+  version: 0.1.1
+  description: |
+    ## 这个接口是什么
+
+    跑在阿里云 ESA（Edge Security Acceleration）边缘函数 + Edge KV 上的极简 KV over HTTP。
+    接口形态参考 [AwesomeKV](https://github.com/GitHub30/AwesomeKV)（Cloudflare Workers KV 的 REST 语义），
+    数据层、编址、令牌、索引、错误处理为 ESA 重写。
+
+    ```http
+    POST /v1/stores                 # 建 store，返回一次性令牌（0 次 KV）
+    PUT  /v1/kv/{key}               # 写值（1 次 KV）
+    GET  /v1/kv/{key}               # 读值（1 次 KV，byte 保真，无 JSON 信封）
+    GET  /v1/kv?prefix=             # 列表（1 次 KV）
+    POST /v1/stores/me/public       # 开公共读 → GET /v1/pub/{store}/{key}
+    ```
+
+    ## 鉴权（与 OpenAI 的习惯一致：Bearer 令牌）
+
+    ```http
+    Authorization: Bearer kv1.<kid>.<payload>.<sig>
+    ```
+    也接受 `X-KV-Token: <token>`。**令牌是服务端用 HMAC-SHA256 自签的凭证，不落任何存储**，
+    所以验签不消耗 KV 次数。payload 内含 `store|caps|exp`：
+
+    | cap | 含义 | 缺它时的响应 |
+    |---|---|---|
+    | `r` | 读值、列表、`:batchGet` | `403 auth.scope_denied` |
+    | `w` | 写 / 删 / 批量写删 / **清空 store** | `403 auth.scope_denied` |
+    | `p` | 开/关公共读 | `403 auth.scope_denied` |
+    | `a` | 管理动作（目前等价于"可清空"） | — |
+
+    管理型端点（`/debug/*`）用的是另一枚凭证：`KV_ADMIN_TOKEN`，同样走 `Authorization: Bearer`。
+
+    ## 必须知道的六个契约要点（都是真机验证过的，别照文档想当然）
+
+    1. **最终一致，没有 read-your-writes**：写入落中心存储后同步到全球边缘 POP，典型几秒、最迟 300 秒
+       （响应头 `x-request-id` 可用于对时）。以 `PUT` 响应中的 `etag`/`size` 为权威值，跨大洲不要立刻回读。
+    2. **平台侧没有 TTL**：ESA 边缘函数的 `EdgeKV.put` 只接受 `(key, value)`，实测
+       `expiration_ttl` / `expirationTtl` / `expiration` 三种拼法全部被静默忽略（`ttl=10s` 与 `ttl=60s`
+       两轮复测，先确认键可读、超时后仍返回 200）。因此本 API 的 TTL 是**软过期**：额外写一枚 `m1.*` 信封
+       记录到期时间（比值多活 300 秒）。⇒ `GET /v1/kv/{key}?full=1` 与列表会把它判为过期，
+       **但普通 `GET /v1/kv/{key}` 仍会返回已过期的值**；要真正释放存储必须 `DELETE`（见 `x-kv-ttl-note`）。
+    3. **list 是尽力而为，不是账本**：索引是单个 KV 文档 `ix1.{store}`，攒批落盘（≥16 条或 ≥25 秒，`?sync=1` 强制）。
+       同一 isolate 内刚写的键会内存合并，**跨 isolate 的后写会覆盖前写 → 列表可能少报**；
+       真值永远以 `v1.*` 为准，精确枚举/对账只能靠控制面 OpenAPI `ListKvs`（见 `tools/janitor.mjs`）。
+    4. **每请求 KV 调用有预算**：默认 8（平台硬限 10）。所有响应头带 `x-kv-ops` 告诉你这次烧了几次；
+       超预算 → `429 platform.kv_budget` + `Retry-After`。批量端点的条数上限**由预算推导**，见 `/meta`。
+    5. **不静默截断**：超过硬上限（batchPut 5 / batchGet 6 / batchDelete 7）→ `400 request.batch_over_budget`，
+       **0 次 KV、0 条写入**；预算只够一部分 → 读/删返回 `206`/`207` + `truncated`，写直接 `400`，绝不"写一半再炸"。
+    6. **公共读是匿名可访问的独立面**：`/v1/pub/{store}/{key}` 与短别称 `/{store}/{key}` 不需要令牌，
+       但必须先显式开启；响应带 CSP sandbox + `x-content-type-options: nosniff`，危险扩展名（html/svg/php…）
+       一律降级为 `application/octet-stream`，避免同域 XSS。开/关都是**最终一致**（实测下线传播可至 ~60s，
+       且 `s-maxage` 让旧内容在缓存里活得更久）。
+
+    ## 限制与配额（免费套餐口径，2026-11-23 官方计费说明）
+
+    | 项 | 值 |
+    |---|---|
+    | 单请求 KV 调用 | ≤ 10（本服务默认预算 8，留索引写回余量） |
+    | 单个 value | 1.8 MB（函数侧上限） |
+    | 请求体默认上限 | 256 KB（`KV_BODY_MAX`，最大 1.8 MB），超限 `413` |
+    | 用户 key | ≤ 240 字节（UTF-8）；物理键 = `v1.{store}.{k|e}.{tok}` ≤ 512 字节 |
+    | 单 namespace 容量 / 数量 | 1024 MB / 免费版 1 个 |
+    | 每月额度 | 100 Credits，**用尽即停服、不自动转按量**（看 Credits 余量，不是看账单） |
+    | KV 读写单价比 | 写约为读的 9 倍（0.7 vs 6.5 元/百万次，Credits 3.5 vs 32.5） |
+
+    ## 每端点 KV 调用次数（回归实测值，不是估算）
+
+    | 端点 | 次数 |
+    |---|---|
+    | `POST /v1/stores` | 0 |
+    | `PUT /v1/kv/{key}` | 1（带 `ttl` 或 `X-KV-Meta` → 2） |
+    | `GET /v1/kv/{key}` | 1（`?full=1` → 2） |
+    | `HEAD` / `DELETE /v1/kv/{key}` | 1 |
+    | `GET /v1/kv`（列表） | 1（`?sync=1` → 3） |
+    | `POST /v1/kv:batchPut` ×N | N + 2（带 ttl/meta 的条目各 +1） |
+    | `POST /v1/kv:batchGet` ×N | N |
+    | `POST /v1/stores/me/public` | 1 |
+    | `DELETE /v1/stores/me` | ≤ 6/轮（1 读索引 + N 删 + ≤2 收尾） |
+    | `GET /v1/pub/{store}/{key}` | 0–2（命中边缘缓存 = 0） |
+
+    ## 怎么读这份文档
+
+    本文件（`openapi.yaml`）是接口的唯一权威描述：`paths` 是路由，`components.headers` 是响应头语义，
+    `components.responses.Error` 是全局错误信封，各端点的 `x-kv-ops` / `x-kv-*` 注释解释了成本与一致性。
+    运维部署步骤（不在接口里）见 git 历史中的 README 与 `PLAN.md`；接口变更后跑 `npm run check` 守契约。
+
+externalDocs:
+  description: 上游语义基线 AwesomeKV（本项目只借鉴接口语义，不复制源码）
+  url: https://github.com/GitHub30/AwesomeKV
+
+servers:
+  - url: https://kvcache.731001.xyz
+    description: |
+      生产（站点已绑定边缘函数路由 `/v1/*` 与 `/*`）。
+      ⚠️ ESA 预览域名 `*.debug.er.aliyun-esa.net` 会带 307/token 跳转，**不能当 API base**。
+
+security:
+  - {}
+
+tags:
+  - name: discovery
+    description: "匿名可读的自检端点（`/`、`/healthz`、`/meta`）。上线后先跑 `/meta` 确认生效的是哪一版。"
+  - name: stores
+    description: "store 生命周期：签发令牌、解析令牌、开关公共读、分批清空。令牌自签，建号 0 次 KV。"
+  - name: objects
+    description: "单键读写删（数据面）。默认要求 Bearer 令牌；`r`/`w` 分权。"
+  - name: batches
+    description: 批量端点。条数上限由每请求 KV 预算推导，超限一律显式报错，绝不静默丢条目。
+  - name: public
+    description: "公共只读面（匿名）。需要先有带 `p` 的令牌显式开启；下线是最终一致而非瞬时。"
+  - name: admin
+    description: "运维探针（`KV_ADMIN_TOKEN`）。用于排查真实客户端 IP、验证 namespace 与 TTL。"
+
+components:
+  securitySchemes:
+    storeToken:
+      type: http
+      scheme: bearer
+      bearerFormat: kv1
+      description: |
+        `Authorization: Bearer kv1.<kid>.<b64url(payload)>.<b64url(sig)>`
+        - payload = `store|caps|exp`（exp=0 表示永不过期）
+        - 服务端 HMAC-SHA256 验签，**不查任何存储 → 0 次 KV**
+        - 一次性在 `POST /v1/stores` 的响应里返回，服务端不留登记 ⇒ 丢了只能另建 store
+        - 撤销：换 `KV_SIGNING_SECRET`（整代失效）或把 store id 填进 `KV_BLOCKED_STORES`
+        - 轮换期可同时接受旧令牌：`KV_SIGNING_SECRET_PREV`（kid=2）、`KV_SIGNING_SECRET_2`（kid=3）
+    adminToken:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: |
+        `/debug/*` 用的运维令牌，取自函数变量 `KV_ADMIN_TOKEN`（与 store 令牌走同一个
+        `Authorization: Bearer` 头，二者不可混用：store 令牌过 `/debug` 会 403 auth.scope_denied）。
+    storeTokenOrAnon:
+      type: http
+      scheme: bearer
+      bearerFormat: kv1
+      description: |
+        当函数变量 `KV_REQUIRE_AUTH=false` 时数据面允许匿名调用，此时所有键落在 `KV_ANON_STORE`
+        （默认 `s_anon00`）前缀下，等价于上游 AwesomeKV 的"整站单命名空间、无鉴权"模式。
+
+  parameters:
+    BearerAuth:
+      name: Authorization
+      in: header
+      description: |
+        `Bearer kv1.<kid>.<payload>.<sig>`（store 令牌）或 `Bearer <KV_ADMIN_TOKEN>`（/debug/*）。
+        也可用 `X-KV-Token` 传令牌（受 CORS `Access-Control-Allow-Headers` 白名单放行）。
+      required: false
+      schema: { type: string }
+    XKvTtl:
+      name: X-KV-TTL
+      in: header
+      description: "TTL 秒数的另一种传法；查询参数 `?ttl=` 优先。非法值视为不过期。"
+      required: false
+      schema: { type: integer, minimum: 5, maximum: 31536000 }
+    XKvMeta:
+      name: X-KV-Meta
+      in: header
+      description: |
+        自定义元信息，必须是 JSON（坏 JSON → `400 request.meta`），序列化后 ≤1KB（超 → `413 kv.meta_too_large`）。
+        带它该次写多花 1 次 KV（另存 `m1.*` 信封）；读取用 `GET /v1/kv/{key}?full=1`。
+      required: false
+      schema: { type: string }
+    XKvReallyMeanIt:
+      name: x-kv-i-really-mean-it
+      in: header
+      description: "清空 store 的第二道保险，必须等于 `yes`，否则 `400 request.invalid`。"
+      required: true
+      schema: { type: string, enum: ["yes"] }
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      description: |
+        传本接口给的 `ETag` → 命中返回 `304`（仍花 1 次 KV，省的是带宽）。
+        传 `*`（仅 PUT/POST）→ "仅在键不存在时写"，已存在返回 `409 kv.condition_failed`；
+        该判定排在任何 KV 写之前，无鉴权匿名模式不启用。
+      required: false
+      schema: { type: string }
+    KeyPath:
+      name: key
+      in: path
+      required: true
+      description: |
+        对象键。URL 里请 percent-encode；服务端只取 pathname（**query 一律当参数，不会污染键名**）。
+        ≤240 字节（UTF-8）；非 `[A-Za-z0-9_-]` 的键走 base64url 通道存储，读取时原名还原。
+        超过 240 字节 → `400 kv.key_too_long`（0 次 KV）。
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 240
+        examples:
+          - greeting
+          - user/头像.png
+          - "a b/c d"
+    StorePath:
+      name: store
+      in: path
+      required: true
+      description: "store id（`s_` + 最多 8 位安全字符），由 `POST /v1/stores` 返回。公共读面只接受此格式。"
+      schema:
+        type: string
+        pattern: "^s_[A-Za-z0-9]{4,10}$"
+    Ttl:
+      name: ttl
+      in: query
+      description: |
+        过期秒数，也接受请求头 `X-KV-TTL`（查询参数优先）。钳制范围 5–31536000；非法值视为不过期。
+        ★ 平台侧不会自动删键（详见文档开头第 2 条）：这是**软过期**，只在 `?full=1` 与列表视图生效。
+      schema:
+        type: integer
+        minimum: 5
+        maximum: 31536000
+    Sync:
+      name: sync
+      in: query
+      description: |
+        `1` = 立刻把内存索引落盘（+2 次 KV：1 读 1 写），让**其他 isolate/POP** 也能看到列表；
+        不带时按 ≥16 条或 ≥25 秒攒批落盘。
+      schema:
+        type: string
+        enum: ["1"]
+    Full:
+      name: full
+      in: query
+      description: |
+        `1` = 多读一次 `m1.*` 信封，返回 JSON 元信息视图（含 `meta` / `expires` / 编码后的值），+1 次 KV。
+        在 `DELETE /v1/stores/me` 上含义不同：同时删除 `m1.*` 元信息键（每键 2 次删）。
+      schema:
+        type: string
+        enum: ["1"]
+    Prefix:
+      name: prefix
+      in: query
+      description: "列表前缀过滤（对索引里的键名做 `startsWith`）。"
+      schema:
+        type: string
+        examples:
+          - user/
+    Limit:
+      name: limit
+      in: query
+      description: 列表页大小，钳制到 1–200（默认 100）。列表只 1 次 KV（读索引文档）。
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 200
+        default: 100
+    Cursor:
+      name: cursor
+      in: query
+      description: "上一页返回的 `cursor`（十进制偏移量字符串）；`null` 表示已到末页。"
+      schema:
+        type: string
+    Confirm:
+      name: confirm
+      in: query
+      required: true
+      description: "清空端点的安全阀，必须等于 `yes`，否则 `400 request.invalid`。"
+      schema:
+        type: string
+        enum: ["yes"]
+    Download:
+      name: download
+      in: query
+      description: "`1` = 公共读强制 `Content-Disposition: attachment`（文件名取 key 的 basename）。"
+      schema:
+        type: string
+        enum: ["1"]
+
+  headers:
+    X-Kv-Ops:
+      description: |
+        **本次请求实际消耗的 KV 调用次数**（成功与失败响应都带）。
+        排查 429/206/207 先看这个数；预算值见 `/meta.kvBudgetPerRequest`。
+      schema:
+        type: integer
+        examples:
+          - 1
+    X-Kv-Size:
+      description: "值字节长度（与 `PUT` 响应的 `size` 一致）。"
+      schema:
+        type: integer
+    X-Kv-Expires:
+      description: "软过期时间（Unix 秒）。只在 `?full=1` 且该键带 `ttl` 时出现；平台不会据此自动删键。"
+      schema:
+        type: integer
+    X-Edge-Cache:
+      description: |
+        公共读专用：`HIT` = 命中函数内置 Cache API（此时 `x-kv-ops: 0`）；`MISS` = 回源 KV 并写入缓存；
+        `OFF` = 该端点未启用边缘缓存（`KV_PUB_CACHE=false`）。私有读写路径**永不**触碰缓存。
+      schema:
+        type: string
+        enum: [HIT, MISS, "OFF"]
+    X-Request-Id:
+      description: "4 位随机请求 id（也出现在错误信封 `error.requestId`）。平台侧没有可查的服务端日志，这是唯一关联标识。"
+      schema:
+        type: string
+    X-KvCache-Ms:
+      description: 函数内处理耗时（毫秒），不含公网 RTT。
+      schema:
+        type: integer
+    ContentDisposition:
+      description: "仅 `?download=1` 时出现：`attachment; filename=\"<key 的 basename>\"`（危险字符替换为 _，截断 120 字符）。"
+      schema:
+        type: string
+    ContentTypeSandbox:
+      description: |
+        公共读的安全 MIME 白名单结果；`.html/.htm/.xhtml/.php/.exe/.apk/.msi/.scr/.jar/.svg` 等
+        一律降级为 `application/octet-stream`。恒配 `X-Content-Type-Options: nosniff` 与 CSP sandbox。
+      schema:
+        type: string
+    Retry-After:
+      description: 建议重试等待秒数（429 平台限频 = 1 或 5；429 预算耗尽 = 2）。
+      schema:
+        type: integer
+    ETag:
+      description: "内容指纹 `\"kv-<sha256(bytes) 前 12B base64url>\"`，读写两侧同算法，**不额外占用 KV**。"
+      schema:
+        type: string
+    CacheControlPrivate:
+      description: "私有读固定 `no-store` + `Vary: Authorization`（避免跨租户串内容）。"
+      schema:
+        type: string
+    CacheControlPublic:
+      description: "公共读为 `public, max-age=…`（内置 Cache API 只认响应里的 max-age，且不支持主动刷新）。"
+      schema:
+        type: string
+
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, retryable]
+          properties:
+            code:
+              type: string
+              description: "稳定机器码，格式 `域.原因`。客户端应当只依赖 code，不要匹配 message 文案。"
+              enum:
+                - auth.missing
+                - auth.invalid_token
+                - auth.expired
+                - auth.scope_denied
+                - store.blocked
+                - store.closed
+                - store.private
+                - store.namespace_missing
+                - store.namespace_full
+                - route.not_found
+                - request.method
+                - request.invalid
+                - request.empty_key
+                - request.meta
+                - request.batch_over_budget
+                - kv.not_found
+                - kv.expired
+                - kv.key_too_long
+                - kv.key_invalid_encoding
+                - kv.value_too_large
+                - kv.meta_too_large
+                - kv.condition_failed
+                - config.secret_missing
+                - config.namespace
+                - config.native_ttl_invalid
+                - platform.kv_budget
+                - platform.kv_error
+                - rate.platform_too_many_requests
+                - rate.platform_write_too_frequent
+                - internal.error
+            message:
+              type: string
+              description: "人类可读说明；5xx 会被脱敏为 `upstream storage error`（预算类自判错误保留原文）。"
+            retryable:
+              type: boolean
+              description: "`true` = 按 `Retry-After` 退避后重试有意义；`false` = 改请求再说。"
+            requestId:
+              type: string
+            budget:
+              type: integer
+              description: "仅 `platform.kv_budget`：本请求的 KV 预算。"
+            ops:
+              type: integer
+              description: "仅预算/平台错误：已消耗的 KV 次数。"
+            items:
+              type: array
+              description: "仅 `kv.size_mismatch`（二进制上传回读大小不一致）。"
+              items:
+                type: object
+                properties: { key: { type: string }, expected: { type: integer }, got: { type: integer } }
+
+    Value:
+      type: object
+      description: |
+        只有在 JSON 响应里回传值时才包一层（`:batchGet`、`?full=1`）。
+        普通 `GET /v1/kv/{key}` 直接回原始字节，**没有 JSON 信封**。
+      required: [encoding, data]
+      properties:
+        encoding:
+          type: string
+          enum: [utf8, base64url]
+          description: "能无损 UTF-8 解码 → `utf8`，否则 `base64url`（不做二次包装，省 33% 体积）。"
+        data:
+          type: string
+
+    WriteResult:
+      type: object
+      description: 写成功（201）。以本响应为权威值，不要写完立刻跨 POP 回读。
+      required: [key, size, etag, ttlEnforced, kvOps]
+      properties:
+        key: { type: string }
+        size: { type: integer, description: "存入字节数（`string` 按 UTF-8 字节计，不是字符数）"}
+        etag: { type: string, description: "与后续 `GET` 的 `ETag` 头一致，可直接用于 `If-None-Match`"}
+        ttl: { type: [integer, "null"], description: 实际生效的请求秒数；未设置为 null }
+        ttlEnforced:
+          type: boolean
+          description: |
+            ★ 固定 `false`（真机定案：边缘函数侧无原生 TTL）。`true` 只在有人显式设
+            `KV_NATIVE_TTL=true` 时出现，但那只是"按请求语义传参"，平台仍忽略。
+        expires: { type: [integer, "null"], description: "仅 `ttlEnforced=true` 才有值；软过期模式恒为 null"}
+        softExpiresAt: { type: [integer, "null"], description: 软过期时刻（Unix 秒）。不代表键被删掉 }
+        ttlNote: { type: string, description: 带 ttl 时给出"键不会自动消失"的提示 }
+        contentType: { type: [string, "null"], description: "由 key 扩展名推断（白名单），或 `X-KV-Meta` 覆盖值"}
+        consistency: { type: string, enum: [eventual] }
+        propagationSecondsMax: { type: integer, default: 300, description: 跨 POP 可见的最大延迟上界（官方 60s 口径偏乐观，实测按 300s 规划） }
+        kvOps: { type: integer, description: "本次消耗；与响应头 `x-kv-ops` 一致"}
+
+    ObjectMetaView:
+      type: object
+      description: "`?full=1` 的元信息视图（比裸读多 1 次 KV）"
+      required: [key, size, etag, value, kvOps]
+      properties:
+        key: { type: string }
+        size: { type: integer }
+        etag: { type: string }
+        contentType: { type: [string, "null"] }
+        expires: { type: [integer, "null"], description: "软过期时刻；未过期时读到已过期 → 转 `410 kv.expired`"}
+        meta:
+          type: [object, "null"]
+          description: "写入时 `X-KV-Meta` 的原样内容（≤1KB）"
+        value: { $ref: '#/components/schemas/Value' }
+        kvOps: { type: integer }
+
+    KeyListPage:
+      type: object
+      description: |
+        列表页。★ 尽力而为：单文档索引 + 本 isolate 内存合并，跨 isolate 的后写会覆盖前写，
+        所以这里**可能少报**；精确枚举请走控制面 `tools/janitor.mjs audit`（OpenAPI `ListKvs`）。
+      required: [store, keys, cursor, total, pendingWrites, kvOps]
+      properties:
+        store: { type: string }
+        keys:
+          type: array
+          items:
+            type: object
+            required: [key]
+            properties:
+              key: { type: string }
+              size: { type: integer }
+              updatedAt: { type: integer, description: 毫秒时间戳 }
+              contentType: { type: [string, "null"] }
+              expires: { type: [integer, "null"], description: 已过期条目不会出现在这里 }
+        cursor: { type: [string, "null"], description: null = 已到末页 }
+        total: { type: integer, description: 过滤后的总数（同样受"可能少报"影响） }
+        pendingWrites: { type: integer, description: 本 isolate 尚未落盘的索引条数 }
+        kvOps: { type: integer }
+
+    BatchGetItem:
+      type: object
+      required: [key, status]
+      properties:
+        key: { type: string }
+        status:
+          type: integer
+          description: 逐条结果码，**不影响外层 200/206**
+          enum: [200, 404, 410]
+        size: { type: integer }
+        etag: { type: string }
+        contentType: { type: string }
+        value: { $ref: '#/components/schemas/Value' }
+
+    BatchGetResult:
+      type: object
+      required: [items, kvOps]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/BatchGetItem' }
+        kvOps: { type: integer }
+        truncated:
+          type: integer
+          description: "仅 206：预算只够读前 N 条，剩下的条数在这里报给你（客户端必须处理）"
+        hint: { type: string }
+
+    BatchPutResult:
+      type: object
+      required: [items, written, kvOps]
+      properties:
+        items:
+          type: array
+          description: 逐条结果。中途失败时后面条目可能缺席（见 stopped）
+          items:
+            type: object
+            required: [key, ok]
+            properties:
+              key: { type: string }
+              ok: { type: boolean }
+              size: { type: integer }
+              code: { type: string, description: 失败时的错误码 }
+              message: { type: string }
+        written: { type: integer }
+        kvOps: { type: integer }
+        partial: { type: boolean, description: true = 有条目没写成功（HTTP 207） }
+        stopped: { type: boolean, description: true = 预算见底提前终止 }
+        error: { type: object, description: 触发中断的原始错误 }
+        indexFlushed:
+          type: [boolean, string, "null"]
+          description: "`skipped(budget)` = 预算不够落索引，键值已写入但列表可能看不到"
+
+    BatchDeleteResult:
+      type: object
+      required: [deleted, notFound, kvOps]
+      properties:
+        deleted: { type: integer, description: "`delete()` 返回 true 的条数"}
+        notFound: { type: integer, description: "返回 false 的条数（官方语义：不存在也算删除失败=false）"}
+        kvOps: { type: integer }
+        partial: { type: boolean }
+        requested: { type: integer }
+        attempted: { type: integer }
+        truncated: { type: integer, description: 超上限被拒的条数（400 场景带 keys） }
+        keys: { type: array, items: { type: string }, description: "仅 400 且是超硬上限时：拒绝处理的键名"}
+        items:
+          type: array
+          description: "仅 207：逐条 ok/code"
+          items:
+            type: object
+            properties: { key: { type: string }, ok: { type: boolean }, code: { type: string } }
+        indexFlushed: { type: [boolean, string, "null"] }
+
+    PurgeResult:
+      type: object
+      description: |
+        分批清空的一轮结果。**可重入**：反复调用直到 `remaining=0`。
+        每轮预算 = 1 次索引读 + N 次删 + ≤2 次收尾，N 由 `KV_BUDGET` 推导（默认 8 → N=5；带 `full=1` → N=2）。
+      required: [removed, remaining, inIndex, inPending, attempted, total, store, hint]
+      properties:
+        removed: { type: integer, description: 本轮摘账条数（含"值本就不存在"的键——官方 delete 对不存在的键返回 false） }
+        remaining: { type: integer, description: 剩余记账 = inIndex + inPending }
+        inIndex: { type: integer }
+        inPending: { type: integer }
+        attempted: { type: integer, description: 本轮尝试条数（=N） }
+        total: { type: integer, description: 进入本轮时的总记账条数 }
+        store: { type: string }
+        hint: { type: string, description: 人读的下一步（"再调 K 轮可清完" / "cleared"） }
+        failed:
+          type: array
+          description: 永久性失败（值可能仍在 namespace）→ 用 janitor 的 ListKvs 兜底
+          items:
+            type: object
+            properties: { key: { type: string }, part: { type: string, enum: [value, meta] }, code: { type: string }, orphan: { type: boolean } }
+        retrying:
+          type: array
+          description: 瞬时失败（预算见底 / 平台限频）→ 保留记账，下一轮继续
+          items:
+            type: object
+            properties: { key: { type: string }, part: { type: string }, code: { type: string } }
+        teardown:
+          type: object
+          description: "仅 remaining=0 时返回：索引键与公共读开关是否删掉"
+          properties:
+            index: { type: [boolean, "null"] }
+            public: { type: [boolean, "null"] }
+        notice: { type: string, description: "未带 `full=1` 时提醒 `m1.*` 元信息键可能残留"}
+
+    StoreCredential:
+      type: object
+      description: 建 store 的返回（201，**0 次 KV**）
+      required: [store, token, caps, baseUrl, limits]
+      properties:
+        store: { type: string, pattern: "^s_[A-Za-z0-9z]{4,10}$" }
+        token: { type: string, description: 一次性返回，服务端不留登记 —— 立即自行保存 }
+        caps: { type: string, description: "子集，如 `rwp`" }
+        expires: { type: [integer, "null"], description: null = 永不过期 }
+        baseUrl: { type: string }
+        limits:
+          type: object
+          properties:
+            keyMaxBytes: { type: integer, default: 240 }
+            bodyMaxBytes: { type: integer, description: "取自 `KV_BODY_MAX`，默认 262144"}
+            valueMaxBytes: { type: integer, default: 1887436, description: 1.8MB（函数侧上限） }
+        notice: { type: string }
+
+    StoreIdentity:
+      type: object
+      description: 解析令牌（0 次 KV，纯验签）
+      required: [store, caps, anon, namespace]
+      properties:
+        store: { type: string }
+        caps: { type: string }
+        expires: { type: [integer, "null"] }
+        anon: { type: boolean, description: true = 无鉴权模式下的匿名租户 }
+        namespace: { type: string }
+
+    PublicState:
+      type: object
+      required: [store, publicRead, url, notice]
+      properties:
+        store: { type: string }
+        publicRead: { type: boolean }
+        url: { type: string, description: "`…/v1/pub/{store}/<key>` 模板" }
+        notice: { type: string, description: "开启同样有传播延迟（实测可达 60s），别假定立即生效" }
+
+    HealthCheck:
+      type: object
+      required: [ok, namespace, budget, edgeCache]
+      properties:
+        ok: { type: integer, const: 1 }
+        namespace: { type: string }
+        budget: { type: integer, description: 本函数实例生效的每请求 KV 预算 }
+        edgeCache: { type: boolean, description: 运行时是否提供内置 Cache API（决定公共读能否 0 次 KV） }
+        consistency: { type: string, const: eventual }
+        propagationSecondsMax: { type: integer, const: 300 }
+
+    KeyCharsetDeclaration:
+      type: object
+      description: |
+        ★ 显式广播我们对物理键字符集的依赖 —— 官方两处口径不一致
+        （《边缘存储入门》说只允许字母数字`-_`；OpenAPI `PutKv` 说不能含空格和 `/`），
+        实现用 `.` 作分隔符且**已在生产 namespace 稳定读写**，说明运行时放行 `.`。
+        平台哪天收紧校验，这里就是排查入口（回归断言会先红）。
+      required: [userKeysAccepted, physical, maxBytes, dependsOn, ref]
+      properties:
+        userKeysAccepted: { type: string }
+        physical: { type: string }
+        maxBytes: { type: integer, const: 512 }
+        dependsOn: { type: string }
+        ref: { type: string }
+
+    LimitsBlock:
+      type: object
+      description: 限额**由配置推导**，不是写死常数 —— 与真实可提交量一致（有回归用例守着）
+      required: [bodyMaxBytes, keyMaxBytes, listPageMax, batchPut, batchPutWithMeta, batchGet, batchDelete, batchCostModel, keyCharset]
+      properties:
+        bodyMaxBytes: { type: integer }
+        keyMaxBytes: { type: integer, const: 240 }
+        listPageMax: { type: integer, const: 200 }
+        batchPut: { type: integer, description: "min(5, budget-2)（不带 ttl/meta 的单条成本 1）" }
+        batchPutWithMeta: { type: integer, description: "min(5, (budget-2)/2) —— 带 meta 或软过期时每条 2 次" }
+        batchGet: { type: integer, description: "min(6, budget)" }
+        batchDelete: { type: integer, description: "min(7, budget-2)" }
+        batchCostModel:
+          type: object
+          properties:
+            flushIndex: { type: integer, const: 2 }
+            perPut: { type: string }
+            perGet: { type: integer, const: 1 }
+            perDelete: { type: integer, const: 1 }
+        keyCharset: { $ref: '#/components/schemas/KeyCharsetDeclaration' }
+
+    OpsModel:
+      type: object
+      properties:
+        create: { type: integer, const: 0 }
+        put: { type: integer, const: 1 }
+        get: { type: integer, const: 1 }
+        delete: { type: integer, const: 1 }
+        list: { type: integer, const: 1 }
+        pubRead: { type: string, const: "0-1 (CDN cache)" }
+
+    MetaInfo:
+      type: object
+      description: |
+        运行时自述。**发布后先看这里**：`spec` + `ttlProbeOptions` + `ttlCapability` 是判断线上版本的指纹
+        （沙箱里 `/tmp` 会被回收，别拿本地临时探针当证据）。
+      required: [service, spec, namespace, kvBudgetPerRequest, nativeTtl, ttlCapability, edgeCache, limits, opsModel]
+      properties:
+        service: { type: string, const: kvcache-esa }
+        spec: { type: string, description: "契约日期戳，如 2026-12-26；用于灰度期确认 POP 上跑的是哪一版" }
+        namespace: { type: string, description: "Edge KV namespace（免费版整账号只能有 1 个）" }
+        consistency: { type: string, const: eventual }
+        propagationSecondsMax: { type: integer, const: 300 }
+        kvBudgetPerRequest: { type: integer, description: "与 /healthz.budget 同源（cfg.kvBudget），不是两处独立配置" }
+        nativeTtl: { type: boolean, description: "false = 软过期信封（真机定案的默认值）" }
+        ttlCapability:
+          type: object
+          properties:
+            edgeRuntimeNativeTtl: { type: boolean, description: "false：真机实测三种参数名同传仍被忽略" }
+            verifiedBy: { type: string, description: "复测入口脚本，如 test/ttl-probe.mjs" }
+            note: { type: string }
+            howExpiredWorks: { type: string, description: "软过期在哪些视图生效、真删靠什么" }
+        ttlProbeOptions:
+          type: array
+          items: { type: string }
+          description: "写侧实际传给 EdgeKV.put 的过期参数名（发布指纹之一）"
+        edgeCache:
+          type: object
+          properties:
+            available: { type: boolean, description: "运行时是否提供内置 Cache API" }
+            enabled: { type: boolean, description: "KV_PUB_CACHE" }
+            ttlSeconds: { type: integer, description: "KV_PUB_TTL（只作用于 /v1/pub/*）" }
+            appliesTo: { type: string, const: "/v1/pub/* only" }
+        limits: { $ref: '#/components/schemas/LimitsBlock' }
+        opsModel: { $ref: '#/components/schemas/OpsModel' }
+        plan: { type: string, description: "代码兜底文案（来自 KV 的 cfg.global），不是探测结果 —— 别当证据" }
+        notice: { type: string }
+
+
+    BatchPutInput:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          maxItems: 5
+          description: "条数超过 `/meta.limits.batchPut`（或带 meta 时的 batchPutWithMeta）→ **400，一条都不写**"
+          items:
+            type: object
+            required: [key]
+            properties:
+              key: { $ref: '#/components/parameters/KeyPath/schema' }
+              ttl: { type: [integer, "null"], minimum: 5, maximum: 31536000 }
+              meta:
+                type: [object, "null"]
+                description: "≤1KB；带它该条写会变成 2 次 KV（值 + m1 信封）"
+              contentType: { type: [string, "null"] }
+              value: {}
+    KeyListInput:
+      type: object
+      required: [keys]
+      properties:
+        keys:
+          type: array
+          minItems: 1
+          maxItems: 7
+          items: { type: string }
+          description: "batchGet 上限 6、batchDelete 上限 7；超上限 → 400 request.batch_over_budget（0 次 KV）"
+
+    DebugKvResult:
+      type: object
+      description: "管理员 TTL/namespace 探针（`KV_ADMIN_TOKEN`）"
+      properties:
+        probe: { type: string }
+        supported: { type: [boolean, "null"], description: "false = 平台忽略了 expiration 参数（真机结论）" }
+        checked: { type: array, items: { type: string } }
+        note: { type: string }
+
+
+  responses:
+    Error:
+      description: |
+        统一错误信封。★ 任何异常都会被转成 JSON —— ESA 对未捕获异常返回 599 并回落兜底源站，
+        那会让"接口坏了"和"源站兜底页"长得一模一样（历史事故来源）。
+        5xx 的 message 一律脱敏成 `upstream storage error`，但**我们自己判定的错误保留原文**
+        （如 `platform.kv_budget`），因为那是接口语义，不是上游异常。
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+        Retry-After:
+          $ref: '#/components/headers/Retry-After'
+        X-Kv-Ops:
+          $ref: '#/components/headers/X-Kv-Ops'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            authMissing:
+              value: { error: { code: auth.missing, message: "Authorization: Bearer <token> required", retryable: false, requestId: "PqNQ" } }
+            budgetExceeded:
+              value: { error: { code: platform.kv_budget, message: "KV operation budget (8) exceeded after 8 ops", retryable: true, requestId: "9LXz", budget: 8, ops: 8 } }
+            capDenied:
+              value: { error: { code: auth.scope_denied, message: "token lacks cap \"r\"", retryable: false, requestId: "t9JQ" } }
+
+    Unauthorized:
+      description: 缺令牌 / 令牌格式错 / 验签失败 / 已过期
+      headers:
+        X-Request-Id:
+          $ref: '#/components/headers/X-Request-Id'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+          examples:
+            noToken:
+              value: { error: { code: auth.missing, message: "Authorization: Bearer <token> required", retryable: false, requestId: "oUlv" } }
+            badSignature:
+              value: { error: { code: auth.invalid_token, message: "signature mismatch", retryable: false, requestId: "Zc11" } }
+            expired:
+              value: { error: { code: auth.expired, message: "token expired", retryable: false, requestId: "Qw77" } }
+
+paths:
+  # ────────────────────────────── 发现类（无需令牌）
+  /:
+    get:
+      tags: [discovery]
+      operationId: getLanding
+      summary: 接口自述与快速上手
+      description: 0 次 KV。给人类/脚本看的落地页，含每个端点的 curl 模板与套餐注意事项。
+      security: []
+      responses:
+        "200":
+          description: 用法摘要
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  name: { type: string }
+                  basedir: { type: string }
+                  upstream: { type: string }
+                  quickstart: { type: array, items: { type: string } }
+                  semantics: { type: object }
+                  freePlanNotes: { type: array, items: { type: string } }
+
+  /healthz:
+    get:
+      tags: [discovery]
+      operationId: healthz
+      summary: 探活与生效配置
+      description: |
+        0 次 KV，只读内存态配置。发布后用它确认 `budget` / `edgeCache` 是否为预期值。
+        注意：这里返回的是**当前命中的那个 isolate** 的配置；灰度期不同 POP 可能返回不同版本。
+      security: []
+      responses:
+        "200":
+          description: 存活
+          headers:
+            X-Kv-Ops: { $ref: '#/components/headers/X-Kv-Ops' }
+            X-Request-Id: { $ref: '#/components/headers/X-Request-Id' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/HealthCheck' }
+
+  /meta:
+    get:
+      tags: [discovery]
+      operationId: meta
+      summary: 运行时契约快照（限额、TTL 能力、边缘缓存）
+      description: |
+        ≤1 次 KV（读 `cfg.global` 作为运维自述）。`spec` + `ttlProbeOptions` + `ttlCapability` 是版本指纹。
+        `limits` 是**推导值**，与真实可提交量一致（`npm run check` 里有断言守着这条）。
+      security: []
+      responses:
+        "200":
+          description: 契约快照
+          headers:
+            X-Kv-Ops: { $ref: '#/components/headers/X-Kv-Ops' }
+            X-KvCache-Ms: { $ref: '#/components/headers/X-KvCache-Ms' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MetaInfo' }
+
+  # ────────────────────────────── store 生命周期
+  /v1/stores:
+    post:
+      tags: [stores]
+      operationId: createStore
+      summary: 自签一枚 store 令牌
+      description: |
+        0 次 KV：令牌由 `KV_SIGNING_SECRET` HMAC 自签，服务端**不落任何登记**，
+        因此没有"列出我的 store"这种接口 —— 响应里的 `token` 是一次性的，立刻自行保存。
+        关掉自助建号：函数变量 `KV_SELF_SERVICE=false`（返回 `403 store.closed`）。
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                caps:
+                  type: string
+                  default: rwp
+                  description: 只保留 r/w/p/a 字符；空则 400
+                ttlDays:
+                  type: integer
+                  default: 0
+                  minimum: 0
+                  maximum: 3650
+                  description: 0 = 永不过期
+            examples:
+              full: { value: { caps: rwp } }
+              readonly:
+                summary: 给只读集成方（不能写、不能删库、不能开公共读）
+                value: { caps: r, ttlDays: 30 }
+      responses:
+        "201":
+          description: 已签发
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StoreCredential' }
+        "400": { $ref: '#/components/responses/Error' }
+        "403": { $ref: '#/components/responses/Error' }
+        "500":
+          description: "config.secret_missing —— 服务端没配 KV_SIGNING_SECRET"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+  /v1/stores/me:
+    parameters:
+      - $ref: '#/components/parameters/Confirm'
+    get:
+      tags: [stores]
+      operationId: whoami
+      summary: 解析令牌（0 次 KV）
+      description: 用来确认令牌归属与 caps，不发真实数据请求。
+      security: [{ storeToken: [] }, { storeTokenOrAnon: [] }]
+      responses:
+        "200":
+          description: 声明内容
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StoreIdentity' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+    delete:
+      tags: [stores]
+      operationId: purgeStore
+      summary: 分批清空本 store（**需要 w 或 a**）
+      description: |
+        免费版没有 cron，删除必须可重入 → 反复调直到 `remaining=0`。
+        必须同时带 `?confirm=yes` 与请求头 `x-kv-i-really-mean-it: yes`（缺一 → 400）。
+        每轮预算：1 次索引读 + N 次删 + ≤2 次收尾，`N = floor((budget-3)/per)`（默认 8 → 5 条/轮；`full=1` → 2 条/轮）。
+        ★ 只读令牌（`caps=r`）**清不掉**：`403 auth.scope_denied`，且判定发生在任何 KV 调用之前。
+        ⚠️ "看不见"不等于"已清空"：索引跨 POP 有传播延迟，刚写完就 purge 可能 `attempted=0 remaining=0` 而值键仍在，
+        兜底一律走控制面 `node tools/janitor.mjs gc`。
+      parameters:
+        - name: full
+          in: query
+          description: "1 = 同时删 m1 元信息键"
+          schema: { type: string, enum: ["1"] }
+        - $ref: '#/components/parameters/XKvReallyMeanIt'
+      security: [{ storeToken: [] }]
+      responses:
+        "200":
+          description: 本轮结果
+          headers:
+            X-Kv-Ops: { $ref: '#/components/headers/X-Kv-Ops' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PurgeResult' }
+        "400": { $ref: '#/components/responses/Error' }
+        "403": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/Error' }
+
+  /v1/stores/me/public:
+    post:
+      tags: [stores]
+      operationId: setPublicRead
+      summary: 开 / 关公共读（需要 p）
+      description: |
+        1 次 KV（写 `pb1.{store}`）。本 isolate 立刻可见，其他 POP 最长 300 秒生效
+        （实测下线传播可至 ~60s，且公共读响应带 edge `s-maxage`，旧内容可能在缓存里活得更久）。
+      security: [{ storeToken: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                on: { type: boolean, default: true }
+      responses:
+        "200":
+          description: 新状态
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PublicState' }
+        "403": { $ref: '#/components/responses/Error' }
+
+  # ────────────────────────────── 列表与批处理
+  /v1/kv:
+    get:
+      tags: [objects]
+      operationId: listKeys
+      summary: 列出键（1 次 KV；**需要 r**）
+      description: |
+        ★ 尽力而为，不是账本：索引是单个 KV 文档 `ix1.{store}`，攒批落盘（≥16 条或 ≥25 秒）。
+        同一 isolate 刚写的键会内存合并所以立刻可见；**跨 isolate 的后写会覆盖前写 → 列表可能少报**。
+        实测：3 个请求各写 1 条并 `sync=1`，40 秒后列表只剩最后落盘那 1 条。
+        真值永远以 `v1.*` 为准；需要精确枚举请用控制面 `tools/janitor.mjs audit`（OpenAPI `ListKvs`）。
+        缺 `r` 的令牌 → 403（只写令牌不再能枚举键名，这是越权修复点）。
+      parameters:
+        - $ref: '#/components/parameters/Prefix'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Sync'
+      security: [{ storeToken: [] }, { storeTokenOrAnon: [] }]
+      responses:
+        "200":
+          description: 一页键
+          headers:
+            X-Kv-Ops: { $ref: '#/components/headers/X-Kv-Ops' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/KeyListPage' }
+        "400": { $ref: '#/components/responses/Error' }
+        "403": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/Error' }
+
+  /v1/kv:batchGet:
+    post:
+      tags: [batches]
+      operationId: batchGet
+      summary: 批量读（每条 1 次 KV；**需要 r**）
+      description: |
+        硬上限 6 条，且条数按剩余预算推导：
+        - 超过 `/meta.limits.batchGet` → **400 `request.batch_over_budget`**（0 次 KV）
+        - 预算只够前 N 条 → **206 + `truncated`**（必须处理，别当成全读到了）
+        ★ 需要 `r`：修复前只写令牌（`caps=w`）也能用它拖库，现已 403。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KeyListInput' }
+      security: [{ storeToken: [] }, { storeTokenOrAnon: [] }]
+      responses:
+        "200":
+          description: 全部处理完
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchGetResult' }
+        "206":
+          description: "预算截断，`truncated` 为未读条数"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchGetResult' }
+        "400": { $ref: '#/components/responses/Error' }
+        "403": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/Error' }
+
+  /v1/kv:batchPut:
+    post:
+      tags: [batches]
+      operationId: batchPut
+      summary: 批量写（**需要 w**；条数由预算推导）
+      description: |
+        硬上限 5 条。单条成本：值 1 次；带 `meta` 或（软过期模式下）带 `ttl` → 2 次。
+        进循环前先算账，**装不下就整批 400，一条都不写**（旧行为是先写一半再抛 503，客户端拿不到回执）。
+        中途被平台限频等瞬时错误打断 → **207 + 逐条 `ok`/`code`** + `written` 计数。
+      parameters:
+        - $ref: '#/components/parameters/Sync'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BatchPutInput' }
+      security: [{ storeToken: [] }]
+      responses:
+        "200":
+          description: 全部写入
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchPutResult' }
+        "207":
+          description: 部分成功（逐条状态见 items[]）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchPutResult' }
+        "400": { $ref: '#/components/responses/Error' }
+        "403": { $ref: '#/components/responses/Error' }
+        "413": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/Error' }
+
+  /v1/kv:batchDelete:
+    post:
+      tags: [batches]
+      operationId: batchDelete
+      summary: 批量删（**需要 w**）
+      description: |
+        硬上限 7 条，按剩余预算推导（留 2 次给索引读写）。
+        官方 `delete()` 对不存在的键返回 false → 计入 `notFound`，**幂等，重跑无害**。
+        预算只够一部分 → 207 + `attempted`/`truncated`。
+      parameters:
+        - $ref: '#/components/parameters/Sync'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/KeyListInput' }
+      security: [{ storeToken: [] }]
+      responses:
+        "200":
+          description: 全部处理完
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchDeleteResult' }
+        "207":
+          description: 部分处理（预算截断或逐条失败）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/BatchDeleteResult' }
+        "400": { $ref: '#/components/responses/Error' }
+        "403": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/Error' }
+
+  # ────────────────────────────── 单键数据面
+  /v1/kv/{key}:
+    parameters:
+      - $ref: '#/components/parameters/KeyPath'
+      - $ref: '#/components/parameters/BearerAuth'
+      - $ref: '#/components/parameters/IfNoneMatch'
+    get:
+      tags: [objects]
+      operationId: getObject
+      summary: 读值（1 次 KV；**需要 r**）
+      description: |
+        **byte 保真**：值原样返回，不套 JSON 信封、不做 base64。
+        `Content-Type` 由 key 扩展名推断（安全白名单，见 `/meta`）；`X-KV-Meta` 写过的 `ct` 在 `?full=1` 视图中给出。
+        固定返回 `Cache-Control: no-store` + `Vary: Authorization`（私有读绝不进边缘缓存，防跨租户串内容）。
+        ⚠️ 软过期模式下，已过期的键**这里仍会返回 200 和旧值**；要判过期用 `?full=1`（→ 410）或看列表。
+      parameters:
+        - $ref: '#/components/parameters/Full'
+      security: [{ storeToken: [] }, { storeTokenOrAnon: [] }]
+      responses:
+        "200":
+          description: 值本体
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            X-Kv-Size: { $ref: '#/components/headers/X-Kv-Size' }
+            X-Kv-Expires: { $ref: '#/components/headers/X-Kv-Expires' }
+            X-Kv-Ops: { $ref: '#/components/headers/X-Kv-Ops' }
+            Cache-Control: { $ref: '#/components/headers/CacheControlPrivate' }
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "206":
+          description: "元信息视图（带 `?full=1` 时返回 JSON，值以 `Value` 结构编码）"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ObjectMetaView' }
+        "304":
+          description: "`If-None-Match` 命中 ETag（不回落数据，仍花 1 次 KV）"
+        "403": { $ref: '#/components/responses/Error' }
+        "404": { $ref: '#/components/responses/Error' }
+        "410": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/Error' }
+
+    head:
+      tags: [objects]
+      operationId: headObject
+      summary: 只 HEAD（1 次 KV；需要 r）
+      description: 与 GET 相同的判定与开销（实现内部仍是一次 range 0-0 读），响应只有头。
+      security: [{ storeToken: [] }, { storeTokenOrAnon: [] }]
+      responses:
+        "200":
+          description: 存在
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            X-Kv-Size: { $ref: '#/components/headers/X-Kv-Size' }
+            X-Kv-Ops: { $ref: '#/components/headers/X-Kv-Ops' }
+          content: {}
+        "403": { $ref: '#/components/responses/Error' }
+        "404": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/Error' }
+
+    put:
+      tags: [objects]
+      operationId: putObject
+      summary: 写值（1 次 KV；**需要 w**）
+      description: |
+        原始请求体即值（不做 JSON 包装 / base64）。UTF-8 可无损解码就按文本存，否则存原始字节 —— 省 33% 体积与 CPU。
+        - 超限 → `413 kv.value_too_large`，**不产生写入**
+        - `If-None-Match: *` → 已存在则 `409 kv.condition_failed`（尽力而为，跨 isolate 无保证；该判定在任何 KV 写之前）
+        - `X-KV-Meta: <JSON ≤1KB>` → 额外 1 次写落 `m1.{store}.{...}`
+        - `?ttl=` / `X-KV-TTL` → 软过期（额外 1 次写）；平台不会自动删键
+      parameters:
+        - $ref: '#/components/parameters/Ttl'
+        - $ref: '#/components/parameters/Sync'
+        - $ref: '#/components/parameters/XKvTtl'
+        - $ref: '#/components/parameters/XKvMeta'
+      security: [{ storeToken: [] }, { storeTokenOrAnon: [] }]
+      responses:
+        "201":
+          description: 已写入（以本响应为权威，别立刻跨 POP 回读）
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            X-Kv-Ops: { $ref: '#/components/headers/X-Kv-Ops' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WriteResult' }
+        "400": { $ref: '#/components/responses/Error' }
+        "403": { $ref: '#/components/responses/Error' }
+        "409": { $ref: '#/components/responses/Error' }
+        "413": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/Error' }
+        "507":
+          description: "namespace 容量耗尽（平台 QuotaFull）"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+
+    post:
+      tags: [objects]
+      operationId: postObject
+      summary: 同 PUT（REST 兼容别名，AwesomeKV 语义）
+      description: "与 `PUT /v1/kv/{key}` 完全等价，为了兼容上游客户端习惯保留。"
+      parameters:
+        - $ref: '#/components/parameters/Ttl'
+        - $ref: '#/components/parameters/Sync'
+      security: [{ storeToken: [] }, { storeTokenOrAnon: [] }]
+      responses:
+        "201":
+          description: 已写入
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WriteResult' }
+        "413": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/Error' }
+
+    delete:
+      tags: [objects]
+      operationId: deleteObject
+      summary: 删值（1 次 KV；**需要 w**）
+      description: |
+        官方语义：键不存在时 `delete()` 也 resolve false → 幂等，重跑无害。
+        `?full=1` 额外删 `m1.*`（+1 次）。索引记账会立即更新（攒批落盘，或 `?sync=1` 强制）。
+      parameters:
+        - $ref: '#/components/parameters/Full'
+        - $ref: '#/components/parameters/Sync'
+      security: [{ storeToken: [] }, { storeTokenOrAnon: [] }]
+      responses:
+        "200":
+          description: 已处理
+          headers:
+            X-Kv-Ops: { $ref: '#/components/headers/X-Kv-Ops' }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [key, deleted, kvOps]
+                properties:
+                  key: { type: string }
+                  deleted: { type: boolean, description: "false = 键本来就不存在（不是错误）" }
+                  kvOps: { type: integer }
+        "403": { $ref: '#/components/responses/Error' }
+        "429": { $ref: '#/components/responses/Error' }
+
+  # ────────────────────────────── 公共只读（匿名）
+  /v1/pub/{store}/{key}:
+    get:
+      tags: [public]
+      operationId: getPublicObject
+      summary: 公共读（0–2 次 KV，命中边缘缓存为 0）
+      description: |
+        不需要令牌，但必须先由带 `p` 的令牌调用 `POST /v1/stores/me/public` 开启（否则 `403 store.private`）。
+        缓存策略分两层：
+        1. 函数内置 Cache API（`x-edge-cache: HIT/MISS/OFF`）—— **不占用站点「缓存规则」条数**，
+           命中时 `x-kv-ops: 0`；官方约束：缓存键必须是 `http://` 形式、TTL 只能靠响应 `max-age`、**不支持主动刷新**；
+        2. CDN 层缓存（生产响应头 `cache-control: public, max-age=60, s-maxage=86400`）。
+        ⚠️ 因此"关掉公共读"或"删掉值"**不会立刻让内容消失**：实测下线传播约 60s，而 `s-maxage` 能让旧内容活到一天。
+           需要即时断供必须另外调 PurgeCaches。
+        安全：`X-Content-Type-Options: nosniff` + CSP sandbox + 危险扩展名（html/svg/php/exe/…）一律
+        降级为 `application/octet-stream`，防止公共读 URL 变成同域 XSS / 钓鱼载体。
+        不要求令牌 ⇒ 内容一律按公开处理，**不要往开了公共读的 store 里放私密数据**。
+      parameters:
+        - $ref: '#/components/parameters/StorePath'
+        - $ref: '#/components/parameters/KeyPath'
+        - $ref: '#/components/parameters/Download'
+        - $ref: '#/components/parameters/Full'
+      security: []
+      responses:
+        "200":
+          description: 内容
+          headers:
+            ETag: { $ref: '#/components/headers/ETag' }
+            X-Kv-Size: { $ref: '#/components/headers/X-Kv-Size' }
+            X-Kv-Ops: { $ref: '#/components/headers/X-Kv-Ops' }
+            X-Edge-Cache: { $ref: '#/components/headers/X-Edge-Cache' }
+            Cache-Control: { $ref: '#/components/headers/CacheControlPublic' }
+            Content-Disposition: { $ref: '#/components/headers/ContentDisposition' }
+            Content-Type: { $ref: '#/components/headers/ContentTypeSandbox' }
+          content:
+            application/octet-stream: { schema: { type: string, format: binary } }
+            text/plain: { schema: { type: string } }
+            image/*: { schema: { type: string, format: binary } }
+        "206":
+          description: "`?full=1` 时的元信息 JSON 视图"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ObjectMetaView' }
+        "304": { description: "If-None-Match 命中" }
+        "403":
+          description: "store.private（未开公共读）或 bad store id"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+        "404": { $ref: '#/components/responses/Error' }
+        "410": { $ref: '#/components/responses/Error' }
+
+  /{store}/{key}:
+    get:
+      tags: [public]
+      operationId: getPublicObjectShort
+      summary: 公共读短别称（等价于 /v1/pub/{store}/{key}）
+      description: |
+        只读；非 GET/HEAD 一律 `403 auth.scope_denied` 且 0 次 KV。
+        store id 必须匹配 `^s_[A-Za-z0-9z]{4,12}$` 且不与保留路径（`v1`/`meta`/`healthz`/`debug`…）冲突。
+      parameters:
+        - $ref: '#/components/parameters/StorePath'
+        - $ref: '#/components/parameters/KeyPath'
+        - name: download
+          in: query
+          schema: { type: string, enum: ["1"] }
+      security: []
+      responses:
+        "200":
+          description: 内容
+          headers:
+            X-Edge-Cache: { $ref: '#/components/headers/X-Edge-Cache' }
+            X-Kv-Ops: { $ref: '#/components/headers/X-Kv-Ops' }
+          content:
+            application/octet-stream: { schema: { type: string, format: binary } }
+        "403": { $ref: '#/components/responses/Error' }
+        "404": { $ref: '#/components/responses/Error' }
+
+  # ────────────────────────────── 运维探针
+  /debug/echo:
+    get:
+      tags: [admin]
+      operationId: debugEcho
+      summary: 回显请求头（KV_ADMIN_TOKEN）
+      description: |
+        用途：确认客户端真实 IP 落在哪个头（决定平台频次控制规则的"特征"怎么配）。0 次 KV。
+        ⚠️ 会把全部请求头返回给调用方，只在管理员排查时用；令牌错误 → 403。
+      security: [{ adminToken: [] }]
+      responses:
+        "200":
+          description: 方法 / URL / 全部请求头
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  method: { type: string }
+                  url: { type: string }
+                  headers: { type: object, additionalProperties: { type: string } }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Error' }
+
+  /debug/kv:
+    get:
+      tags: [admin]
+      operationId: debugKv
+      summary: TTL / namespace 真机探针（KV_ADMIN_TOKEN）
+      description: |
+        写侧同时传 `expiration_ttl` / `expirationTtl` / `expiration` 三种参数名（等哪天平台支持就零成本生效）。
+        `step=write` 写探针键 `__probe__last`（值里带 `{at,ttl}`）并立刻回读；
+        等待 `ttl+5s` 之后 `step=read`：`exists=false` → 原生 TTL 生效；`exists=true`（且 `elapsedSeconds > ttl`）→ 不生效。
+        ★ 2026-12-25 实测结论：**不生效**（elapsed 18s / 78s 两档都仍在）→ 默认已改为软过期 `KV_NATIVE_TTL=false`。
+        探针键名只用 `[A-Za-z0-9_]`，不含分隔符 `.`，避免与业务键空间纠缠。
+      parameters:
+        - name: step
+          in: query
+          schema: { type: string, enum: [write, read], default: write }
+        - name: ttl
+          in: query
+          description: 探针键 TTL 秒（默认 5，最小 1）
+          schema: { type: integer, minimum: 1 }
+      security: [{ adminToken: [] }]
+      responses:
+        "200":
+          description: 探测结果（含 kvOps 与判定文案）
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DebugKvResult' }
+        "401": { $ref: '#/components/responses/Unauthorized' }
+        "403": { $ref: '#/components/responses/Error' }
+        "500":
+          description: "config.namespace / store.namespace_missing —— namespace 还没在控制台建"
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ErrorEnvelope' }
