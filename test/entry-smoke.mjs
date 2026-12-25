@@ -241,6 +241,74 @@ await t("T1-4 batchPut/batchGet 预算可控", async () => {
  * T8：删掉函数变量 KV_BUDGET 之后行为必须不变（默认 8 只有一个真源）
  * —— 这是"只留 2 个密钥变量"的前提；修复前默认是 4，删变量会让批量接口集体报错
  */
+/**
+ * T4：/meta.limits 广播的批量条数必须与真实行为一致（旧版是写死常数，budget 一变就骗人）
+ * 做法：读 /meta → 用 n=max 发一次（必须被接受）→ 再用 max+1 发一次（必须显式报错，不得静默丢条目）
+ */
+await t("T4 /meta 广播的批量条数与实际行为一致（n 可用、n+1 显式拒绝）", async () => {
+  const body = (keys, items) => JSON.stringify(items ? { items } : { keys });
+  const H = { "content-type": "application/json" };
+  for (const budget of ["8", "4", "10"]) {
+    ENV.KV_BUDGET = budget;
+    const m = (await run("GET", "/meta")).json.limits;
+    const s = (await run("POST", "/v1/stores", { headers: { "content-type": "application/json" }, body: '{"caps":"rwp"}' })).json;
+
+    const okGet = await run("POST", "/v1/kv:batchGet", { token: s.token, headers: H, body: body(Array.from({ length: m.batchGet }, (_, i) => `m${i}`)) });
+    assert.ok([200, 206].includes(okGet.status), `budget=${budget} 按 /meta 的 ${m.batchGet} 条读被拒：${okGet.status} ${okGet.text}`);
+    assert.ok(okGet.kv <= Number(budget), `kv=${okGet.kv} 超预算`);
+    const overGet = await run("POST", "/v1/kv:batchGet", { token: s.token, headers: H, body: body(Array.from({ length: m.batchGet + 1 }, (_, i) => `m${i}`)) });
+    // 读多 1 条：超硬上限或超预算都只是"少读几条"，必须显式 206/truncated 或 400，不能悄悄丢
+    assert.ok([400, 206].includes(overGet.status), `超出 /meta 公布的批量读上限被静默处理：${overGet.status} ${overGet.text}`);
+    if (overGet.status === 206) {
+      assert.ok(overGet.json.truncated >= 1, JSON.stringify(overGet.json).slice(0, 120));
+      assert.equal(overGet.json.items.length + overGet.json.truncated, m.batchGet + 1);
+    }
+
+    const okPut = await run("POST", "/v1/kv:batchPut", {
+      token: s.token, headers: H,
+      body: body(null, Array.from({ length: m.batchPut }, (_, i) => ({ key: `mm${i}`, value: "v" }))),
+    });
+    assert.equal(okPut.status, 200, `budget=${budget} 按 /meta 的 ${m.batchPut} 条写被拒：${okPut.status} ${okPut.text}`);
+    assert.equal(okPut.json.written, m.batchPut, okPut.text);
+    const overPut = await run("POST", "/v1/kv:batchPut", {
+      token: s.token, headers: H,
+      body: body(null, Array.from({ length: m.batchPut + 1 }, (_, i) => ({ key: `mx${i}`, value: "v" }))),
+    });
+    assert.equal(overPut.status, 400, `batchPut 超上限必须显式 400（旧行为是静默 slice 丢条目）：${overPut.status} ${overPut.text}`);
+    assert.equal(overPut.kv, 0, "拒绝时不得已经烧掉 KV");
+    assert.ok(![...mem.keys()].some((k) => k.startsWith(`v1.${s.store}.k.mx`)), "400 之后不得有任何条目落库");
+
+    const okDel = await run("POST", "/v1/kv:batchDelete", {
+      token: s.token, headers: H, body: body(Array.from({ length: m.batchDelete }, (_, i) => `mm${i}`)),
+    });
+    assert.ok([200, 206, 207].includes(okDel.status), `budget=${budget} 按 /meta 的 ${m.batchDelete} 条删被拒：${okDel.status} ${okDel.text}`);
+    // 删除多 1 条：超硬上限 → 400；只是超预算 → 207 + truncated（删操作幂等，重试无害）
+    const overDel = await run("POST", "/v1/kv:batchDelete", {
+      token: s.token, headers: H, body: body(Array.from({ length: m.batchDelete + 1 }, (_, i) => `mm${i}`)),
+    });
+    assert.ok([400, 207].includes(overDel.status), overDel.text);
+    if (overDel.status === 207) {
+      assert.ok(overDel.json.truncated >= 1, JSON.stringify(overDel.json));
+      assert.equal(overDel.json.attempted, m.batchDelete, JSON.stringify(overDel.json));
+      assert.ok(overDel.kv <= Number(budget), `kv=${overDel.kv} 超预算`);
+    }
+
+    if (m.batchPutWithMeta !== undefined && m.batchPutWithMeta < m.batchPut) {
+      const withMeta = await run("POST", "/v1/kv:batchPut", {
+        token: s.token, headers: H,
+        body: body(null, Array.from({ length: m.batchPut }, (_, i) => ({ key: `mq${i}`, value: "v", meta: { a: 1 } }))),
+      });
+      // 带 meta 时每条 2 次 KV：要么全下（200）、要么中途失败但逐条如实上报（207）、要么整批拒掉（400）
+      assert.ok([200, 207, 400].includes(withMeta.status), `budget=${budget} 带 meta ${m.batchPut} 条 → ${withMeta.status} ${withMeta.text}`);
+      assert.ok(withMeta.kv <= Number(budget), `带 meta 时超预算：kv=${withMeta.kv}`);
+      if (withMeta.status === 400) assert.equal(withMeta.kv, 0, "整批拒掉时必须 0 次 KV");
+      else assert.equal(withMeta.json.items.length, m.batchPut, "部分成功也必须逐条给条目");
+      assert.ok(m.batchPutWithMeta <= m.batchPut, "/meta 必须区分带不带 meta 的容量");
+    }
+  }
+  ENV.KV_BUDGET = "8";
+});
+
 await t("T8 不传 KV_BUDGET → 默认 8，批量 5 条照常工作", async () => {
   delete ENV.KV_BUDGET;
   try {

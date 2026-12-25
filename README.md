@@ -37,7 +37,7 @@
 | `HEAD` / `DELETE` | **1** | |
 | `GET /v1/kv?prefix=` | **1** | 单文档索引 `ix1.{store}`，自动合并本 isolate 未落盘的写 |
 | `?sync=1` | +2 | 立刻把索引落盘（跨 isolate 可见） |
-| `POST /v1/kv:batchPut` ×3 | ≤5 | 3 写 + 索引读/写各 1；条数由预算推导，装不下先 400（0 写） |
+| `POST /v1/kv:batchPut` ×3 | ≤5 | 3 写 + 索引读/写各 1；条数由预算推导：超上限 **400（0 次 KV、0 条写入）**，中途平台报错 → **207 + 逐条 code** |
 | `POST /v1/kv:batchGet` ×3 | ≤4 | 预算不足返回 **206 + truncated**，不再中途 503 |
 | `DELETE /v1/stores/me` | ≤6/轮 | 需 `w`/`a`；每轮 `removed/remaining/attempted/total`；瞬时失败进 `retrying[]`（保留记账），永久失败进 `failed[]`+`orphan` 并摘账 → **不会 remaining 永不动** |
 | `GET /v1/pub/{store}/{k}` | ≤2 → **CDN 命中 0** | 公共读开关也有 60s 内存缓存 |
@@ -193,7 +193,8 @@ curl -sI $KV_BASE/v1/kv/greeting -H "authorization: Bearer $KV_TOKEN" | grep -i 
 - **list 是尽力而为**：索引攒批落盘（≥16 条或 ≥25 秒），换 isolate 后可能看不到刚写的 key；需要立刻可见就带 `?sync=1`。真值始终以 `v1.*` 为准，孤儿/一致性由 `tools/janitor.mjs` 用 OpenAPI `ListKvs` 对账。
 - **Content-Type 由 key 扩展名决定**（同上游）；要自定义请带 `X-KV-Meta`（+1 次写）。
 - **单请求默认预算 8 次 KV**（`config.DEFAULT_KV_BUDGET`，官方上限 10）：批量条数**由预算推导**而不是写死常数——
-  写侧 `floor((budget-ops-2)/单条成本)`，读侧 `budget-ops`。装不下一条 → **400** `request.batch_over_budget`，绝不"先写一半再炸"。
+  写侧 `floor((剩余预算-2)/单条成本)`（2 = 索引读+写回；带 `meta` 或非原生 TTL 时单条算 2 次），读侧 `剩余预算`。
+  超过硬上限（put 5 / get 6 / delete 7）一律 **400，绝不静默 slice 丢条目**；预算只够部分 → 读回 **206 + truncated**、删回 **207 + truncated**、写直接 **400**。`/meta.limits` 与这些数字同源推导。
 - **caps 是硬边界**：读值/列表/`:batchGet` 需要 `r`；写/删/批量写需要 `w`；开公共读需要 `p`；
   `DELETE /v1/stores/me`（清空）需要 **`w` 或 `a`**——只发 `r` 的集成方**不能删库**。全部判定 0 次 KV 早退。
 - 免费套餐（计算 AI 订阅免费版）**无 SLA、不支持大流量业务**：0 元/月 + 每月 **100 Credits**，构建/边缘函数请求/KV 读写/存储共享同一份额度；**Credits 用尽即停服，不会自动转按量**（官方《计费说明》2026-11-23）。所以运维要看的是「套餐 Credits 余量」而不是账单金额 —— 想避免停服就升高级版，想省钱就压 KV 调用次数（写单价是读的 9 倍）。

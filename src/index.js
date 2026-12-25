@@ -339,8 +339,13 @@ async function batch(request, url, kv, cfg, store, claims, kind, sync) {
   if (!can(claims.caps, "w")) throw new ApiError(403, "auth.scope_denied", 'batch write needs cap "w"');
 
   if (kind === ":batchPut") {
-    const items = Array.isArray(body.items) ? body.items.slice(0, 5) : [];
-    if (!items.length) throw new ApiError(400, "request.invalid", "items[] required");
+    const raw = Array.isArray(body.items) ? body.items : [];
+    if (!raw.length) throw new ApiError(400, "request.invalid", "items[] required (≤5)");
+    // T4：超过硬上限不再静默 slice 丢弃（客户端会误以为整批已写），与 batchGet/batchDelete 一样显式报错
+    if (raw.length > 5) {
+      throw new ApiError(400, "request.batch_over_budget", `:batchPut 单次最多 5 条，收到 ${raw.length} 条`);
+    }
+    const items = raw;
     const costs = items.map((it) => putCost(it, cfg.nativeTtl));
     const worst = Math.max(...costs);
     preflight(kv, worst, ":batchPut", items.length);           // ← 0 次 KV 之前判定，绝不半写
@@ -482,7 +487,12 @@ function clampTtl(v) {
   if (!Number.isFinite(n) || n <= 0) return 0;
   return Math.min(31536000, Math.max(5, Math.round(n)));
 }
-const asArray = (v, max) => (Array.isArray(v) ? v.slice(0, max) : (() => { throw new ApiError(400, "request.invalid", `keys[] required (≤${max})`); })());
+/** 批量入参统一解析：必须是非空数组，条数超硬上限直接 400（静默截断会让客户端误判） */
+const asArray = (v, max) => {
+  if (!Array.isArray(v) || !v.length) throw new ApiError(400, "request.invalid", `keys[] required (≤${max})`);
+  if (v.length > max) throw new ApiError(400, "request.batch_over_budget", `单次最多 ${max} 条，收到 ${v.length} 条`);
+  return v;
+};
 
 function packValue(it) {
   if (it.encoding === "base64" || it.binary) {
@@ -521,8 +531,10 @@ async function meta(cfg, kv) {
     limits: {
       bodyMaxBytes: cfg.bodyMax, keyMaxBytes: 240, listPageMax: 200,
       // ★ 随 KV_BUDGET 推导，不再写死 —— 免得"文档说 5 条、实际预算只够 2 条"
+      //   与 preflight/slice 的实际语义一一对应：batchPut 硬上限 5、batchGet 硬上限 6、batchDelete 硬上限 7
       batchPut: Math.min(5, Math.max(0, Math.floor((cfg.kvBudget - FLUSH_COST) / 1))),
-      batchGet: Math.max(0, cfg.kvBudget),
+      batchPutWithMeta: Math.min(5, Math.max(0, Math.floor((cfg.kvBudget - FLUSH_COST) / 2))),  // 带 meta 或非原生 TTL 时每条 2 次
+      batchGet: Math.min(6, Math.max(0, cfg.kvBudget)),
       batchDelete: Math.min(7, Math.max(0, Math.floor((cfg.kvBudget - FLUSH_COST) / 1))),
       batchCostModel: { flushIndex: FLUSH_COST, perPut: "1（带 meta 或非原生 TTL 时 2）", perGet: 1, perDelete: 1 },
       // T10：显式广播我们对物理键字符集的依赖（平台哪天收紧校验，这里就是排查入口）
