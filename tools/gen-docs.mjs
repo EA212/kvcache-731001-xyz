@@ -14,7 +14,7 @@
  */
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
-import { load as parseYaml } from "js-yaml";
+import { parseYaml } from "./yaml.mjs";
 
 const SRC = "openapi.yaml";
 const raw = readFileSync(SRC, "utf8");

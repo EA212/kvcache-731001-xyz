@@ -14,12 +14,12 @@
  * live 模式会自己 POST /v1/stores 建一枚临时 store，跑完必须 purge 并断言零残留（文档里写了怎么清）。
  */
 import fs from "node:fs";
-import { load } from "js-yaml";
+import { parseYaml } from "./yaml.mjs";
 
 const argv = process.argv.slice(2);
 const OFFLINE = argv.includes("--offline");
 const BASE = (process.env.E2E_BASE || "https://kvcache.731001.xyz").replace(/\/+$/, "");
-const spec = load(fs.readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8"));
+const spec = parseYaml(fs.readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8"));
 let pass = 0;
 const fails = [];
 const t = (name, cond, detail = "") => { if (cond) { pass++; console.log(`  ✓ ${name}`); } else { fails.push(`${name}${detail ? " → " + detail : ""}`); console.log(`  ✗ ${name}${detail ? "  → " + detail : ""}`); } };

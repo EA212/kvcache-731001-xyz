@@ -3,8 +3,8 @@
   // 控制台「构建信息」里被它管理的同名项不生效；改配置请改这个文件再推分支。
   // 包管理器支持 npm / pnpm / yarn / cnpm / bun；installCommand/buildCommand 设为空字符串则跳过该步骤。
 
-  // 函数入口 = npm run build（esbuild）生成的单文件：纯 ASCII、无裸 import、运行时零依赖，
-  // 因此云端不需要安装/构建，最抗构建环境差异。
+  // 函数入口 = npm run build 生成的单文件：纯 ASCII、无裸 import、运行时零依赖，
+  // 构建脚本也只用 Node 内置模块（不装任何 npm 包），最抗构建环境差异。
   // 改了 src/*.js 后本地执行：npm run build && node test/entry-smoke.mjs && git push
   "name": "kvcache-731001-xyz",
   "entry": "./src/entry.js",
